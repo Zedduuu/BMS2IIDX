@@ -13,6 +13,7 @@ import pathlib
 from . import cli_log
 
 import hashlib
+import os
 import shutil
 import struct
 import tempfile
@@ -149,7 +150,10 @@ def build_container(entries: list[bytes], name: bytes = b"bms2iidx",
     count = len(entries)
     first = 0x48 + 4 * count
     head = bytearray(0x48)
-    head[0:len(name)] = name[:0x0F]
+    # 名字域最多 0x0F 字节。必须先截断再切：若左边比右边长，bytearray 的切片赋值
+    # 会**缩短**整个 head，把后面的偏移表位置(0x10)/条目数(0x14)冲掉。
+    _name = bytes(name[:0x0F])
+    head[0:len(_name)] = _name
     struct.pack_into("<I", head, 0x10, first)
     struct.pack_into("<I", head, 0x14, count)
     table = bytearray()
@@ -193,8 +197,12 @@ def transcode_to_riff(src: Path, use_cache: bool = True, channels: int = 2,
             raise AudioError(f"转码失败 {src.name}: {proc.stderr.decode('utf-8', 'replace')[:200]}")
         riff = _clean_riff(out.read_bytes())
     if use_cache:
+        # 先写临时文件再 os.replace：并行转码时两个采样号可能指向同一个源文件，
+        # 直接 write_bytes 会让另一个进程读到写了一半的缓存。
         try:
-            cp.write_bytes(riff)
+            tmp = cp.with_name(cp.name + f".{os.getpid()}.tmp")
+            tmp.write_bytes(riff)
+            os.replace(tmp, cp)
         except OSError:
             pass
     return riff
@@ -213,61 +221,66 @@ def transcode_many(items, channels: int = 2, block_size: int = 256,
                    workers: int | None = None, on_progress=None):
     """items: [(key, Path)] → {key: riff 或 None}，多核并行。
 
-    on_progress(done, total)：分批上报，用来做细粒度进度条（每 40 个报一次）。
+    on_progress(done, total)：每 40 个报一次，用来做细粒度进度条。
+    整批只建一个进程池（§par.imap）：以前按 40 个一批建池，1259 个采样光建池就 15 s。
     """
-    from .par import pmap
+    from .par import imap
     items = list(items)
     tasks = [(k, str(p), channels, block_size) for k, p in items]
     out, errs = {}, {}
-    CH = 40
+    total = len(tasks)
     done = 0
-    for i in range(0, len(tasks), CH):
-        part = tasks[i:i + CH]
-        for key, riff, err in pmap(_transcode_task, part, workers):
-            out[key] = riff
-            if err:
-                errs[key] = err
-        done += len(part)
-        if on_progress:
+    for key, riff, err in imap(_transcode_task, tasks, workers):
+        out[key] = riff
+        if err:
+            errs[key] = err
+        done += 1
+        if on_progress and (done % 40 == 0 or done == total):
             try:
-                on_progress(done, len(tasks))
+                on_progress(done, total)
             except Exception:                                  # noqa: BLE001
                 pass
     return out, errs
 
 
 def build_keysound(samples: dict[int, Path], max_sample: int | None = None,
-                   warnings: list | None = None, progress=None, channels: int = 2) -> tuple[bytes, dict]:
-    """samples: 采样号 → 文件路径。返回 (容器字节, 统计)。缺失的采样号用静音补齐。"""
+                   warnings: list | None = None, progress=None, channels: int = 2,
+                   workers: int | None = None) -> tuple[bytes, dict]:
+    """samples: 采样号 → 文件路径。返回 (容器字节, 统计)。缺失的采样号用静音补齐。
+
+    转码走 transcode_many 并行（与 schedule / stream 分支同一套）：默认键音模式
+    以前是逐条 ffmpeg 串行，整曲几百个采样时是转换里最长的一段。
+    """
     warn = warnings if warnings is not None else []
     n = max(samples, default=0) if max_sample is None else max_sample
     if n <= 0:
         raise AudioError("没有任何采样")
     silence = pcm_to_adpcm_riff([0.0] * int(RATE * 0.05), channels=channels)
-    entries: list[bytes] = []
+    entries: list[bytes] = [silence] * n          # 缺失/解码失败的位置保持静音
     missing = 0
-    total_bytes = 0
+    todo: list[tuple[int, Path]] = []
     for i in range(1, n + 1):
         src = samples.get(i)
         if src is None or not Path(src).exists():
-            entries.append(silence)
             missing += 1
             if missing <= 5:
                 why = "BMS 没定义这个音" if src is None else f"文件缺失 {pathlib.Path(src).name}"
                 warn.append(f"采样 {i} {why}，已用静音补齐")
             continue
-        try:
-            riff = transcode_to_riff(Path(src), channels=channels)
-        except AudioError as e:
-            entries.append(silence)
+        todo.append((i, Path(src)))
+    got, errs = transcode_many(todo, channels=channels, workers=workers,
+                               on_progress=progress)
+    total_bytes = 0
+    for i, _src in todo:
+        riff = got.get(i)
+        if riff is None:
             missing += 1
-            warn.append(f"采样 {i} 解码失败 → 静音：{e}")
+            warn.append(f"采样 {i} 解码失败 → 静音：{errs.get(i) or '未知错误'}")
             continue
-        entries.append(riff)
+        entries[i - 1] = riff
         total_bytes += len(riff)
-        if progress:
-            progress(i, n)
-    return build_container(entries), {"samples": n, "missing": missing, "payload_bytes": total_bytes}
+    return build_container(entries), {"samples": n, "missing": missing,
+                                      "payload_bytes": total_bytes}
 
 
 def preview_from_pcm(samples, seconds: float = PREVIEW_SECONDS) -> bytes:
@@ -292,11 +305,12 @@ def preview_from_pcm(samples, seconds: float = PREVIEW_SECONDS) -> bytes:
                            per_entry_fields=[field_block_for(PREVIEW_TRACK_ID)])
 
 
-def build_preview(events: list[tuple[int, int]], resolve, seconds: float = PREVIEW_SECONDS) -> bytes:
+def build_preview(events: list[tuple[int, object]], resolve, seconds: float = PREVIEW_SECONDS) -> bytes:
     """把前 N 秒的所有声音混成预览音。
 
-    events: [(毫秒, 采样号)]，按时间升序；resolve(采样号) 返回采样文件路径或 None。
-    注意：events 里的采样号必须是**原始 BMS 采样号**，不能用重映射后的容器编号。
+    events: [(毫秒, 采样标识)]，按时间升序；resolve(标识) 返回采样文件路径或 None。
+    注意：标识必须是**重映射之前**的东西（原始 BMS 采样号，或 `convert` 里的
+    `(原号, 主名)` key），不能用重映射后的容器编号；标识只要可哈希即可（当缓存键用）。
     """
     total = int(RATE * seconds)
     buf = [0.0] * total
@@ -307,7 +321,10 @@ def build_preview(events: list[tuple[int, int]], resolve, seconds: float = PREVI
         if sample not in cache:
             src = resolve(sample)
             try:
-                cache[sample] = decode_to_pcm(Path(src)) if src and Path(src).exists() else None
+                # 只解前 seconds 秒：事件起点都落在预览窗口内，采样从头播放，
+                # 用不到更后面的部分（长 BGM 整条解码会白等几十秒、白占内存）。
+                cache[sample] = (decode_to_pcm(Path(src), seconds=seconds)
+                                 if src and Path(src).exists() else None)
             except AudioError:
                 cache[sample] = None
         clip = cache[sample]
@@ -333,3 +350,103 @@ def build_preview(events: list[tuple[int, int]], resolve, seconds: float = PREVI
     riff = pcm_to_adpcm_riff(buf, channels=2, block_size=ENC_BLOCK)
     return build_container([riff], b"",
                            per_entry_fields=[field_block_for(PREVIEW_TRACK_ID)])
+
+# ---- 读文件头拿采样时长（不启子进程，2026-11-29） ---------------------------
+# sample_order=long-first 要给每个采样排时长。以前一个采样一次 ffprobe：Windows 上
+# 每次约 10 ms，MOBILYS 的 1259 个 ogg 实测花 13.2 s（占整首转换 30.9 s 的四成）。
+# ogg / wav 的时长都能直接从文件里读出来：ogg = 最后一页 granule / 采样率，
+# wav = data 块长度 / byte_rate。读不出来（格式不认识、文件坏了）返回 None，
+# 调用方照旧退回 ffprobe。
+
+def _wav_seconds(path: Path) -> float | None:
+    """RIFF/WAVE 时长 = data 块长度 / byte_rate。"""
+    try:
+        with path.open("rb") as f:
+            head = f.read(12)
+            if len(head) < 12 or head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
+                return None
+            byte_rate = 0
+            data_len = None
+            while True:
+                ch = f.read(8)
+                if len(ch) < 8:
+                    return None
+                cid = ch[:4]
+                size = struct.unpack("<I", ch[4:])[0]
+                if cid == b"fmt ":
+                    fmt = f.read(size + (size & 1))
+                    if len(fmt) < 12:
+                        return None
+                    byte_rate = struct.unpack("<I", fmt[8:12])[0]
+                elif cid == b"data":
+                    data_len = size
+                    break
+                else:
+                    f.seek(size + (size & 1), 1)
+            if not byte_rate or data_len is None:
+                return None
+            return data_len / byte_rate
+    except OSError:
+        return None
+
+
+def _ogg_seconds(path: Path) -> float | None:
+    """ogg 时长 = 最后一页的 granule position / 采样率（vorbis；opus 固定 48k）。"""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            head = f.read(4096)
+            i = head.find(b"OggS")
+            if i < 0 or len(head) < i + 28:
+                return None
+            payload = i + 27 + head[i + 26]
+            tag = head[payload:payload + 8]
+            if tag[:7] == b"\x01vorbis":
+                rate = struct.unpack("<I", head[payload + 12:payload + 16])[0]
+            elif tag == b"OpusHead":
+                rate = 48000
+            else:
+                return None
+            if rate <= 0:
+                return None
+            # 从文件尾往前找「正好结束在文件末尾」的那一页：granule 就在页头里
+            span = 65536
+            while True:
+                start = max(0, size - span)
+                f.seek(start)
+                block = f.read(size - start)
+                pos = len(block)
+                while True:
+                    j = block.rfind(b"OggS", 0, pos)
+                    if j < 0:
+                        break
+                    pos = j
+                    if len(block) < j + 27:
+                        continue
+                    nsegs = block[j + 26]
+                    if len(block) < j + 27 + nsegs:
+                        continue
+                    page = 27 + nsegs + sum(block[j + 27:j + 27 + nsegs])
+                    if start + j + page != size:      # 不是最后一页
+                        continue
+                    gran = struct.unpack("<q", block[j + 6:j + 14])[0]
+                    if gran >= 0:
+                        return gran / rate
+                if start == 0 or span > (4 << 20):
+                    return None
+                span *= 2
+    except OSError:
+        return None
+
+
+_FAST_DURATION = {".ogg": _ogg_seconds, ".oga": _ogg_seconds,
+                  ".wav": _wav_seconds, ".wave": _wav_seconds}
+
+
+def duration_seconds(src: str | Path) -> float | None:
+    """不启子进程读采样时长（秒）；格式不认识或读不出来返回 None。"""
+    p = Path(src)
+    fn = _FAST_DURATION.get(p.suffix.lower())
+    if fn is None:
+        return None
+    return fn(p)

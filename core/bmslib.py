@@ -21,9 +21,12 @@ import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor
 
+from . import bms as bms_mod
 from . import enc as enc_mod
 
-EXTS = {".bms", ".bme", ".bml", ".pms"}
+# 索引器能扫到的扩展名：与扫描/转换共用 core/bms.py 的白名单（§8-L1），
+# 另加 .pms（能列出、但转换层会拒）
+EXTS = set(bms_mod.CHART_EXTS) | set(bms_mod.PMS_EXTS)
 HEAD_FIRST = 2 * 1024          # 绝大多数谱面前 1KB 内就有 #TITLE
 HEAD_SECOND = 64 * 1024        # 没有 #TITLE 再补到 64KB
 CHUNK = 300                    # 多进程一次处理多少个文件
@@ -32,7 +35,10 @@ CHUNK = 300                    # 多进程一次处理多少个文件
 _HEAD_RE = re.compile(
     rb"(?im)^[ \t]*#(TITLE|SUBTITLE|ARTIST|GENRE|PLAYLEVEL|DIFFICULTY|BPM|PLAYER|"
     rb"STAGEFILE|TOTAL|SUBARTIST)[ \t]+([^\r\n]*)")
-_CH_RE = re.compile(rb"(?m)^#\d{3}([12][1-9])")
+# 通道号首位定侧：1x/3x/5x = 1P（可见键/不可见键/长按键），2x/4x/6x = 2P。
+# 以前只抓 [12][1-9]，只写了长按键或不可见键的谱面会被当成"没有 P2 通道"，
+# DP 判定就漏了；5 键/7 键仍只看 1x 可见键（parse_head 里的 n_sp），别让长按键混进去。
+_CH_RE = re.compile(rb"(?m)^#\d{3}([1-6][1-9])")
 _KEY_ORDER = ("TITLE", "SUBTITLE", "ARTIST", "SUBARTIST", "GENRE", "PLAYLEVEL",
               "DIFFICULTY", "BPM", "PLAYER", "STAGEFILE", "TOTAL")
 
@@ -48,8 +54,7 @@ def _clean_level(raw) -> int | None:
     s = str(raw).strip()
     if not s:
         return None
-    import re as _re
-    m = _re.search(r"\d+", s)
+    m = re.search(r"\d+", s)
     if not m:
         return None
     try:
@@ -91,7 +96,7 @@ def _extract(raw: bytes, enc: str):
     sp, p2 = set(), set()
     for m in _CH_RE.finditer(raw):
         code = m.group(1).decode("ascii")
-        (sp if code.startswith("1") else p2).add(code)
+        (sp if code[0] in "135" else p2).add(code)
     return h, sp, p2
 
 
@@ -128,8 +133,8 @@ def parse_head(path: pathlib.Path) -> dict | None:
                            ("STAGEFILE", "stagefile"), ("TOTAL", "total")):
             m = re.search(rf"(?im)^[ \t]*#{key}[ \t]+([^\r\n]*)", text)
             h[field] = m.group(1).strip() if m else ""
-        sp = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}(1[1-9])", text)}
-        p2 = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}(2[1-9])", text)}
+        sp = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}([135][1-9])", text)}
+        p2 = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}([246][1-9])", text)}
     else:
         h, sp, p2 = _extract(raw, enc)
         if _looks_broken(h):
@@ -149,12 +154,15 @@ def parse_head(path: pathlib.Path) -> dict | None:
                                        ("TOTAL", "total")):
                         m = re.search(rf"(?im)^[ \t]*#{key}[ \t]+([^\r\n]*)", text)
                         h[field] = m.group(1).strip() if m else ""
-                    sp = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}(1[1-9])", text)}
-                    p2 = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}(2[1-9])", text)}
+                    # 与字节分支同一口径：[135] = 1P、[246] = 2P（含长按/不可见键），
+                    # 否则这个兜底分支会把「只有 2P 长按」的 DP 谱判成 SP。
+                    sp = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}([135][1-9])", text)}
+                    p2 = {m.group(1) for m in re.finditer(r"(?m)^#\d{3}([246][1-9])", text)}
 
     player = h.get("player", "")
     dp = player == "3" or bool(p2)
-    n_sp = len({c for c in sp if c != "16"})       # 16 = 转盘
+    # 只数可见键 1x：5x 是长按键、3x 是不可见键，都不能当键位算
+    n_sp = len({c for c in sp if c[0] == "1" and c != "16"})       # 16 = 转盘
     keys = 5 if (n_sp and n_sp <= 5 and "18" not in sp and "19" not in sp) else 7
     if dp:
         keys = 5 if ("28" not in p2 and "29" not in p2) else 7
@@ -252,12 +260,22 @@ class LibraryIndex:
         self.path = pathlib.Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.executescript(SCHEMA.replace("CREATE INDEX IF NOT EXISTS idx_root_title_f JSON1_PLACEHOLDER;", ""))
-        _migrate_stats_cols(self.conn)          # 老库补统计列
         self.closed = False
-        self.conn.commit()
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.executescript(SCHEMA.replace("CREATE INDEX IF NOT EXISTS idx_root_title_f JSON1_PLACEHOLDER;", ""))
+            _migrate_stats_cols(self.conn)          # 老库补统计列
+            self.conn.commit()
+        except BaseException:
+            # 构造失败必须自己关连接：Windows 上句柄没放掉，调用方连「把坏索引改名」
+            # 都做不到（gui/bmslib_view._open_index 靠改名重建）。以前这里漏了，
+            # 于是索引一坏就起不来——见 HANDOFF §9.44。
+            try:
+                self.conn.close()
+            except Exception:                                  # noqa: BLE001
+                pass
+            raise
 
     # ---------------------------------------------------------------- 扫描
     def refresh(self, root: pathlib.Path | str, progress=None,
@@ -267,9 +285,12 @@ class LibraryIndex:
         root_s = str(root)
         t0 = time.perf_counter()
 
-        known_files: dict[str, tuple[int, float]] = {
-            p: (s, m) for p, s, m in self.conn.execute(
-                "SELECT path, size, mtime FROM charts WHERE root=?", (root_s,))}
+        known_files: dict[str, tuple[int, float]] = {}
+        known_by_folder: dict[str, list[str]] = {}
+        for _p, _f, _s, _m in self.conn.execute(
+                "SELECT path, folder, size, mtime FROM charts WHERE root=?", (root_s,)):
+            known_files[_p] = (_s, _m)
+            known_by_folder.setdefault(_f, []).append(_p)
         known_dirs: dict[str, tuple[float, list[str]]] = {}
         for folder, mtime, children in self.conn.execute(
                 "SELECT folder, mtime, children FROM dirs WHERE root=?", (root_s,)):
@@ -280,20 +301,24 @@ class LibraryIndex:
 
         visited: set[str] = set()          # 走到的目录（含跳过的）
         changed: set[str] = set()          # 需要核对文件的目录
+        unreadable: set[str] = set()       # 没读出来的目录：它和它的子树都不能判「消失」
         new_dirs: dict[str, tuple[float, list[str]]] = {}
         candidates: list[tuple] = []       # (path, folder, name, size, mtime)
         seen_files: set[str] = set()       # 本次确认存在的文件
         failed = 0
         skipped_dirs = 0
 
+        stopped = False
         stack = [(root_s, "")]
         while stack:
             if should_stop and should_stop():
+                stopped = True
                 break
             dirpath, rel = stack.pop()
             try:
                 dm = os.stat(dirpath).st_mtime
             except OSError:
+                unreadable.add(rel)
                 continue
             visited.add(rel)
             kd = known_dirs.get(rel)
@@ -305,11 +330,15 @@ class LibraryIndex:
                                   (rel + "/" + name).lstrip("/")))
                 continue
             children: list[str] = []
-            changed.add(rel)
             try:
                 entries = list(os.scandir(dirpath))
             except OSError:
+                # 读不出来时它的子目录也不会被枚举到，若照常判「消失」会把整棵子树的
+                # 记录一起删掉（权限问题、文件被占用、网络盘掉线都会走到这里）
+                unreadable.add(rel)
                 continue
+            # 读不出来的目录不算「变动」：否则它下面已有的记录会被当成已删除清掉
+            changed.add(rel)
             for ent in entries:
                 try:
                     if ent.is_dir(follow_symlinks=False):
@@ -367,16 +396,23 @@ class LibraryIndex:
         # 变动的目录里，DB 有但本次没看到的文件 → 删掉
         removed = 0
         for rel in changed:
-            existing = [p for (p,) in self.conn.execute(
-                "SELECT path FROM charts WHERE root=? AND folder=?", (root_s, rel))]
-            gone = [p for p in existing if p not in seen_files]
+            gone = [p for p in known_by_folder.get(rel, ()) if p not in seen_files]
             if gone:
                 cur.executemany("DELETE FROM charts WHERE path=?", [(p,) for p in gone])
                 removed += len(gone)
-        # 整个目录已消失
-        vanished = [f for f in known_dirs if f not in visited]
+        # 整个目录已消失。★ 只有「走完了」才能这么判断：中途取消（关窗口就会）时
+        # visited 是残缺的，照着删会把没走到的目录连同已算好的统计一起清掉。
+        def _under_unreadable(p: str) -> bool:
+            if "" in unreadable:           # 连根都读不出来，这次什么都不能判
+                return True
+            return any(p == u or p.startswith(u + "/") for u in unreadable)
+
+        vanished = ([] if stopped
+                    else [f for f in known_dirs
+                          if f not in visited and not _under_unreadable(f)])
         if vanished:
             cur.executemany("DELETE FROM charts WHERE root=? AND folder=?", [(root_s, f) for f in vanished])
+            removed += max(0, cur.rowcount)
             cur.executemany("DELETE FROM dirs WHERE root=? AND folder=?", [(root_s, f) for f in vanished])
         if new_dirs:
             cur.executemany(
@@ -390,8 +426,12 @@ class LibraryIndex:
         self.conn.commit()
 
         ms = int((time.perf_counter() - t0) * 1000)
-        added = len([r for r in rows if r[0] not in known_files])
-        return {"root": root_s, "total": len(seen_files) if changed else len(known_files),
+        added = sum(1 for r in rows if r[0] not in known_files)
+        # total 直接数库：按 seen_files 数只会数到「这次真正枚举过的目录」，
+        # 增量扫描（大部分目录被跳过）时会显示成很小的数字。
+        total_now = self.conn.execute("SELECT COUNT(*) FROM charts WHERE root=?",
+                                      (root_s,)).fetchone()[0]
+        return {"root": root_s, "total": total_now, "stopped": stopped,
                 "known": len(known_files), "added": added,
                 "updated": len(rows) - added, "removed": removed,
                 "failed": failed, "dirs": len(visited),
@@ -421,11 +461,14 @@ class LibraryIndex:
     def query_songs(self, root: str, text: str = "", folder: str | None = None,
                     difficulty: int | None = None, dp: int | None = None,
                     keys: int | None = None,
-                    order: str = "title", limit: int = 100, offset: int = 0):
+                    order: str = "title", limit: int = 100, offset: int = 0,
+                    desc: bool = False):
         """按「歌曲」聚合：一行 = 一个文件夹（一首歌）。
 
         返回 row = (folder, title, artist, genre, 谱面数, 最高难度, 最高等级,
                     keys, dp, bpm, 代表谱面path, 最长时长, 最高均值, 最高峰值, 最高推荐等级)
+        order 可选 title/artist/genre/folder/charts/length（未知值退回 title），
+        desc=True 倒序（表头点第二下）。
         """
         where = ["root=?"]
         args: list = [str(root)]
@@ -452,21 +495,27 @@ class LibraryIndex:
 
         total = self.conn.execute(
             f"SELECT COUNT(DISTINCT folder) FROM charts WHERE {ws}", args).fetchone()[0]
-        col = {"title": "title COLLATE NOCASE", "artist": "artist COLLATE NOCASE",
-               "folder": "folder", "charts": "n"}.get(order, "title COLLATE NOCASE")
+        # 排序用输出别名：聚合列不能直接按列名排（会拿到任意一行），
+        # 而且旧写法 order="charts" 抛 sqlite3.OperationalError: no such column: n（G10）
+        col = {"title": "s_title COLLATE NOCASE", "artist": "s_artist COLLATE NOCASE",
+               "genre": "s_genre COLLATE NOCASE", "folder": "folder",
+               "charts": "n", "length": "s_len"}.get(order, "s_title COLLATE NOCASE")
+        direction = "DESC" if desc else "ASC"
         rows = self.conn.execute(
             f"""SELECT folder,
-                       MAX(NULLIF(title, '')), MAX(NULLIF(artist, '')), MAX(NULLIF(genre, '')),
-                       COUNT(*), MAX(difficulty), MAX(level),
+                       MAX(NULLIF(title, '')) AS s_title,
+                       MAX(NULLIF(artist, '')) AS s_artist,
+                       MAX(NULLIF(genre, '')) AS s_genre,
+                       COUNT(*) AS n, MAX(difficulty), MAX(level),
                        MAX(keys), MAX(dp), MAX(NULLIF(bpm, '')),
                        MIN(path),
-                       MAX(length_ms), MAX(mean_nps), MAX(peak_nps), MAX(rec_level)
+                       MAX(length_ms) AS s_len, MAX(mean_nps), MAX(peak_nps),
+                       MAX(rec_level)
                 FROM charts WHERE {ws}
                 GROUP BY folder
-                ORDER BY {col} LIMIT ? OFFSET ?""",
+                ORDER BY {col} {direction}, folder LIMIT ? OFFSET ?""",
             args + [limit, offset]).fetchall()
-        # COUNT(*) 的别名给排序用不了，单独补一列
-        return [r + (r[4],) for r in rows], total
+        return rows, total
 
     def stats_missing(self, paths: list[str]) -> list[str]:
         """这些路径里还没统计过的"""

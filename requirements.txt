@@ -1,3 +1,5 @@
 PySide6>=6.6
 pypinyin>=0.50
-fonttools>=4.50   # 只给 tools/gen_glyphs.py 用，运行时不依赖
+numpy>=1.24        # core 顶层就 import（bga/mix/poor/thumb），缺了连 gui.ui 都导入不了
+ifstools>=3.0      # 只给坏判层 / 叠加层用（core/poor.py 读写 .ifs）
+fonttools>=4.50    # 只给 tools/gen_glyphs.py 用，运行时不依赖

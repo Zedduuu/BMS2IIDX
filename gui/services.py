@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -27,18 +28,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core import bms as bms_mod                 # noqa: E402
+from core import chart1                         # noqa: E402
 from core import plan as plan_mod               # noqa: E402
 from core import convert as convert_mod         # noqa: E402
-from core.musicdb import MusicDB                # noqa: E402
+from core import songfiles                      # noqa: E402
+from core.musicdb import MusicDB, contents_of   # noqa: E402
 
 MANIFEST_NAME = "bms2iidx_deployed.json"
-# 真实槽号（与 .1 目录一致）：0=HYPER 1=NORMAL 2=ANOTHER 3=BEGINNER 4=LEGGENDARIA
-# DP 依次 +6：6=HYPER 7=NORMAL 8=ANOTHER 9=BEGINNER 10=LEGGENDARIA
-SLOT_NAMES = {0: "SP HYPER", 1: "SP NORMAL", 2: "SP ANOTHER", 3: "SP BEGINNER",
-              4: "SP LEGGENDARIA", 6: "DP HYPER", 7: "DP NORMAL", 8: "DP ANOTHER",
-              9: "DP BEGINNER", 10: "DP LEGGENDARIA"}
-# BMS #DIFFICULTY → 槽号：2=NORMAL 3=HYPER 4=ANOTHER 5=LEGGENDARIA（BEGINNER 不导入）
-SLOT_BY_KIND = {2: 1, 3: 0, 4: 2, 5: 4}
+# 槽号与 #DIFFICULTY→槽位的映射表都在 core.chart1（§9.3 第 3 项）：
+#   SLOT_NAMES（'HYPER' / 'DP HYPER'）与 KIND_TO_SLOT。
+# 以前这里另抄一份带 'SP ' 前缀的 SLOT_NAMES + 一份 SLOT_BY_KIND，
+# 于是 _slot_int 必须靠"去掉前缀再比"才认得 plan 给的槽名 —— 现已统一。
 from .help_text import ABOUT_PAGE as _ABOUT_RAW, HELP_PAGE    # noqa: E402
 from core.version import APP_VERSION as _VER                  # noqa: E402
 ABOUT_PAGE = _ABOUT_RAW.replace("{{version}}", _VER)
@@ -179,25 +179,32 @@ def player() -> PlayerScores:
 
 # ------------------------------------------------------------------ 源侧
 def _lanes_of(chart) -> dict:
-    """判定键位布局：SP 标准 = 7键+1皿；DP 标准 = 14键+2皿"""
+    """判定键位布局：SP 标准 = 7键+1皿；DP 标准 = 14键+2皿
+
+    键位按"用到的列"算，普通通道与长按通道合并后再数（§8-L10 的同一口径）：
+    只数 11-19 / 21-29 的话，一张长按独占若干列的谱面会被算成 0-1 键，
+    于是 7 键谱被当成 5K（自动槽位被清空、整行灰底），DP 右侧只有长按的谱
+    也会被判成 SP。core.bms 的 BMSChart.is_dp 早就把 61-69 算进去了，这里跟上。
+    """
     chans = chart.header.get("_channels", set()) or set()
-    p1 = {c for c in ("11", "12", "13", "14", "15", "18", "19", "16") if c in chans}
-    p2 = {c for c in ("21", "22", "23", "24", "25", "28", "29", "26") if c in chans}
-    keys1 = len(p1 & {"11", "12", "13", "14", "15", "18", "19"})
-    keys2 = len(p2 & {"21", "22", "23", "24", "25", "28", "29"})
-    scr1 = "16" in p1
-    scr2 = "26" in p2
+    lanes1 = {bms_mod.CH_P1[c] for c in chans if c in bms_mod.CH_P1}
+    lanes1 |= {bms_mod.CH_LN_P1[c] for c in chans if c in bms_mod.CH_LN_P1}
+    lanes2 = {bms_mod.CH_P2[c] for c in chans if c in bms_mod.CH_P2}
+    lanes2 |= {bms_mod.CH_LN_P2[c] for c in chans if c in bms_mod.CH_LN_P2}
+    keys1, keys2 = len(lanes1 - {7}), len(lanes2 - {7})
+    scr1, scr2 = 7 in lanes1, 7 in lanes2
     return {
-        "p1_channels": sorted(p1),
-        "p2_channels": sorted(p2),
+        "p1_channels": sorted(c for c in chans if c in bms_mod.CH_P1),
+        "p2_channels": sorted(c for c in chans if c in bms_mod.CH_P2),
         "keys1": keys1, "keys2": keys2, "scratch1": scr1, "scratch2": scr2,
         "has_7key": keys1 >= 7,
-        "is_dp": keys2 > 0,
+        "is_dp": bool(getattr(chart, "is_dp", False)) or bool(lanes2),
         # 标准 SP：7 键 + 1 皿，且没有 P2 侧
-        "standard_sp": keys1 == 7 and scr1 and keys2 == 0,
+        "standard_sp": keys1 == 7 and scr1 and keys2 == 0 and not scr2,
         # 标准 DP：两侧各 7 键 + 各 1 皿
         "standard_dp": keys1 == 7 and scr1 and keys2 == 7 and scr2,
-        "five_key": 0 < keys1 < 7 and not scr2,
+        # 5K/5B：单侧不足 7 键；P2 有任何一个键都不算（以前只看 P2 皿）
+        "five_key": 0 < keys1 < 7 and keys2 == 0 and not scr2,
     }
 
 
@@ -251,12 +258,24 @@ def chart_detail(path: pathlib.Path) -> dict:
 
 
 def _slot_int(name) -> int | None:
-    """plan 的 auto_slot 是槽名（'HYPER' 等），转成数字；空返回 None"""
+    """plan 的 auto_slot 是槽名（core.chart1.SLOT_NAMES：'HYPER' / 'DP HYPER'），
+    转成槽号；空返回 None。
+
+    先按全名精确匹配：DP 槽名就是 "DP HYPER"，去掉前缀反而对不上（§8-L10）。
+    第二遍再容错带 "SP "/"DP " 前缀的旧写法（老队列 json、手工填的槽名）。
+    """
     if not name:
         return None
-    s = str(name).strip().upper()
-    for k, v in SLOT_NAMES.items():
-        if v.replace("SP ", "").replace("DP ", "").upper() == s:
+    s = " ".join(str(name).upper().split())      # 折叠多余空格
+
+    def _bare(text: str) -> str:
+        return " ".join(text.upper().split()).removeprefix("DP ").removeprefix("SP ").strip()
+
+    for k, v in chart1.SLOT_NAMES.items():
+        if v.upper() == s:
+            return k
+    for k, v in chart1.SLOT_NAMES.items():
+        if _bare(v) == _bare(s):
             return k
     return None
 
@@ -284,9 +303,10 @@ def scan_folder(folder: str, progress=None) -> dict:
             "peak_nps": round(c.peak_nps, 2),
             "bpm": c.bpm,
             "rejected": list(c.rejected),
+            "warning": list(c.warning),      # 解析/时间轴警告，界面上用 tooltip 显示
             # 5K 谱：不参与自动分配
             "auto_slot": None if five else _slot_int(c.auto_slot),
-            "kind_slot": None if five else SLOT_BY_KIND.get(c.kind),
+            "kind_slot": None if five else chart1.KIND_TO_SLOT.get(c.kind),
             **d,
         })
     # 7K 在前（按难度、等级），5K 全部置底
@@ -314,6 +334,9 @@ def thumbnail_preview(folder: str, stagefile: str, version: int = 34,
     · 34+ → movie_thumbnail 228×130
     · 32- → thumbnail 278×186
     模板优先用目标安装里现成的封面（带官方边框），没有就用内置默认。
+
+    这一代没有选曲缩略图（20–26）时返回空串：转换时也不会写这张图，
+    预览再给一张等于骗人（§9.3 第 2 项）。
     """
     if not stagefile:
         return ""
@@ -321,7 +344,10 @@ def thumbnail_preview(folder: str, stagefile: str, version: int = 34,
     if not src.exists():
         return ""
     from core import addons
-    thumb_dir, thumb_size = addons.thumbnail_spec(version)
+    spec = addons.thumbnail_spec(version)
+    if spec is None:
+        return ""
+    thumb_dir, thumb_size = spec
 
     template = None
     if game_dir:
@@ -342,11 +368,17 @@ def thumbnail_preview(folder: str, stagefile: str, version: int = 34,
 
 
 def frame_to_thumb(raw: bytes, version: int = 34, game_dir: str = "") -> str:
-    """把一帧原始画面按封面规格处理（裁切+模板边框），返回临时 PNG 路径"""
+    """把一帧原始画面按封面规格处理（裁切+模板边框），返回临时 PNG 路径。
+
+    这一代没有选曲缩略图（20–26）时返回空串，调用方会把原始帧直接显示出来。
+    """
     import tempfile
     from core import addons
 
-    thumb_dir, size = addons.thumbnail_spec(version)
+    spec = addons.thumbnail_spec(version)
+    if spec is None:
+        return ""
+    thumb_dir, size = spec
     src = pathlib.Path(tempfile.gettempdir()) / "bms2iidx_frame_src.png"
     src.write_bytes(raw)
 
@@ -363,6 +395,39 @@ def frame_to_thumb(raw: bytes, version: int = 34, game_dir: str = "") -> str:
     out = pathlib.Path(tempfile.gettempdir()) / f"bms2iidx_frame_thumb_{size[0]}.png"
     addons.make_thumbnail(src, out, template, size=size)
     return str(out)
+
+
+TEMP_PATTERNS = ("thumb_pick_*.png", "bms2iidx_frame_thumb_*.png")
+
+
+def purge_stale_temp(max_age_days: int = 7) -> dict:
+    """清掉本程序以前留在 %TEMP% 和 out/gui_preview 里的过期文件（§8-L37）。
+
+    这些文件都是可再生的中间产物：thumb.pick_frame 抽帧用的 PNG、
+    frame_to_thumb 的处理结果、封面预览。以前只增不减，用户的临时目录里
+    会堆到几百个。这里只删「超过 max_age_days 没动过」的，正在用的不动。
+    """
+    import tempfile
+    import time
+
+    limit = max(1, int(max_age_days)) * 86400
+    now = time.time()
+    targets = [(pathlib.Path(tempfile.gettempdir()), TEMP_PATTERNS),
+               (ROOT / "out" / "gui_preview", ("thumb_*.png",))]
+    removed, failed = [], []
+    for root, patterns in targets:
+        if not root.is_dir():
+            continue
+        for pat in patterns:
+            for p in root.glob(pat):
+                try:
+                    if now - p.stat().st_mtime < limit:
+                        continue
+                    p.unlink()
+                    removed.append(str(p))
+                except OSError:
+                    failed.append(str(p))
+    return {"removed": removed, "failed": failed, "days": max_age_days}
 
 
 def frame_candidates(folder: str, chart: dict, count: int = 12) -> list[bytes]:
@@ -385,11 +450,13 @@ def frame_candidates(folder: str, chart: dict, count: int = 12) -> list[bytes]:
 
 # ------------------------------------------------------------------ 副标题（谱师署名）
 def default_subtitle(charts: list[dict], picked_files: list[str],
-                     prefix: str = "BMS: ", max_lines: int = 3) -> str:
+                     prefix: str = "", max_lines: int = 3) -> str:
     """按所选谱面的 #SUBARTIST 原文生成副标题
 
-    规则：按谱面顺序收集、去重；每个谱面一行、前缀 BMS:；最多 3 行
+    规则：按谱面顺序收集、去重；每个谱面一行；最多 3 行
     （34 代官方最多 3 行）；谱面自带的 "/" 原样保留。
+
+    不加 "BMS: " 前缀（G10）；需要时传 prefix。
     """
     by_file = {c.get("file"): c for c in charts}
     lines: list[str] = []
@@ -524,7 +591,10 @@ def read_env(game_dir: str) -> dict:
     log = contents / "log.txt"
     out = {"log": str(log), "log_exists": log.exists(), "hooks": [],
            "mod_folders": [], "omnifix": "", "layeredfs": "",
-           "game_version": "", "thumbnail_dir": ""}
+           "game_version": "", "thumbnail_dir": "",
+           # 下面 deploy_* 三个字段只在"日志里确实能看到 hook 列表"时才算数
+           # （deploy_decided）；日志读不到或没提 hook 时由 _deploy_target 看文件在不在。
+           "deploy_decided": False}
     if not log.exists():
         return out
     try:
@@ -576,6 +646,8 @@ def read_env(game_dir: str) -> dict:
     hooks_all = out["loaded_hooks"] or out["hooks"]
     out["ifs_hook_loaded"] = any("ifs_hook" in h for h in hooks_all)
     out["omnifix_loaded"] = any("omnifix" in h for h in hooks_all)
+    # 日志里没有 hook 名字 = 判断依据不足，别把"猜的"当成结论（§9.3 第 8 项）
+    out["deploy_decided"] = bool(hooks_all)
 
     # ---- 部署目标：由"有没有 omnifix"决定文件名，由"实际 mod 目录"决定目录 ----
     #   omnifix 存在  → 游戏读 music_omni.bin，目标沿用 omni 目录（现状，已验证）
@@ -604,11 +676,12 @@ def read_env(game_dir: str) -> dict:
     return out
 
 
-def id_block(db_path: str) -> dict:
-    """当前代的 ID 号段与已用量"""
+def id_block(db_path: str, raw: bytes | None = None) -> dict:
+    """当前代的 ID 号段与已用量（raw 可传已读好的明文曲库，省一次整库读）"""
     from core import reapply
 
-    raw = _db_plain(db_path)
+    if raw is None:
+        raw = _db_plain(db_path)
     ver, avail, unk, slots = reapply._header(raw)
     lo, hi = ver * 1000, ver * 1000 + 999
     have = reapply.ids_in_db(raw)
@@ -683,6 +756,8 @@ def probe_target(game_dir: str) -> dict:
         "db_version": None, "db_slots": None, "db_songs": None,
         "env": env, "ids": {}, "manifest": None, "deployed": [],
         "problems": [],
+        # 四套「游戏读哪份曲库」推断的分歧（§9.3 第 8 项，只报告不改行为）
+        "env_conflicts": env_conflicts(contents),
     }
     if not db:
         for b in _dbinfo.get("bad") or []:
@@ -712,7 +787,7 @@ def probe_target(game_dir: str) -> dict:
     if _dbinfo.get("kind") == "base" and any(
             b.get("kind") == "omni" for b in _dbinfo.get("bad") or []):
         out["problems"].append("omni 曲库读不出来，已退回本体曲库（只读基线）")
-    _slotinfo = _game_db_info(contents)
+    _slotinfo = _dbinfo                      # 上面已经读过一遍，不再重复扫候选
     out["db_slot"] = _slotinfo.get("slot")
     out["db_rel"] = _slotinfo.get("rel")
     out["db_candidates"] = [
@@ -720,9 +795,9 @@ def probe_target(game_dir: str) -> dict:
         for c in _slotinfo.get("candidates", [])
     ]
     out["db_songs"] = len(reapply.ids_in_db(raw))
-    out["ids"] = id_block(str(db))
+    out["ids"] = id_block(str(db), raw)
 
-    man_path = omni / MANIFEST_NAME
+    man_path = _manifest_for_read(contents)
     if man_path.exists():
         try:
             man = json.loads(man_path.read_text(encoding="utf-8"))
@@ -763,13 +838,8 @@ def lib_root_for(game_dir: str) -> pathlib.Path:
 
 
 def _contents_from_db(db_path: pathlib.Path) -> pathlib.Path:
-    """从曲库路径反推 contents"""
-    parts = list(pathlib.Path(db_path).parts)
-    low = [x.lower() for x in parts]
-    for marker in ("data_mods", "data"):
-        if marker in low:
-            return pathlib.Path(*parts[:low.index(marker)])
-    return pathlib.Path(db_path).parent
+    """从曲库路径反推 contents —— 规则只在 core.musicdb.contents_of 一份"""
+    return contents_of(db_path)
 
 
 def _songlib(game_dir: str):
@@ -786,14 +856,16 @@ def _db_head(path: pathlib.Path) -> dict:
     import struct as _struct
     try:
         from core import dbmask
-        raw_all = path.read_bytes()
-        raw16 = raw_all[:16]
-        if len(raw16) >= 16 and raw16[:4] != b"IIDX" and dbmask.is_masked(raw_all):
-            raw16 = dbmask.unmask(raw_all)[:16]
+        # 只读头：掩码库只异或前 64 字节（dbmask.OMNI_MASK），
+        # 以前为了判掩码把整份曲库读进内存（34 库 5.6MB × 最多 10 个候选）。
         with path.open("rb") as f:
-            head = raw16
+            head = f.read(dbmask.OMNI_MASK)
+        raw16 = head[:16]
+        if len(raw16) >= 16 and raw16[:4] != b"IIDX" and dbmask.is_masked(head):
+            raw16 = dbmask.unmask(head)[:16]
+        head = raw16
         if len(head) < 16:
-            return {"bad": f"文件太短（{len(head)} 字节）",
+            return {"bad": f"文件太短（{path.stat().st_size} 字节）",
                     "head_hex": head.hex(" "), "size": path.stat().st_size}
         if head[:4] != b"IIDX":
             return {"bad": "头部不是 IIDX", "head_hex": head[:8].hex(" "),
@@ -939,10 +1011,14 @@ def _song_files(contents: pathlib.Path, sid: int) -> dict:
             break
     audio = None
     if sound and sound.is_dir():
-        cands = sorted(sound.glob(f"{pad}*.2dx")) or sorted(sound.glob(f"{sid}*.2dx"))
+        # 排除 {id}_pre.2dx（试听）：旧写法只看"有没有 .2dx"，
+        # 只有试听、没有正篇音源的歌会被当成音源齐全（部署后进歌黑屏）。
+        cands = sorted({p for p in list(sound.glob(f"{pad}*.2dx"))
+                        + list(sound.glob(f"{sid}*.2dx"))
+                        if not p.stem.endswith("_pre")})
         audio = cands[0] if cands else None
     movie = None
-    for ext in (".mp4", ".wmv"):
+    for ext in (".mp4", ".wmv", ".m4v"):
         movie = find([r / "movie" for r in _mod_roots(contents)]
                      + [contents / "data/movie"], f"{pad}{ext}")
         if movie:
@@ -954,9 +1030,15 @@ def _song_files(contents: pathlib.Path, sid: int) -> dict:
     thumb_dirs += [contents / "data/graphic/movie_thumbnail",
                    contents / "data/graphic/thumbnail"]
     for b in thumb_dirs:
-        q = b / f"{pad}_thum.png"
-        if q.exists():
-            thumb = q
+        # 27 代起是 graphic/movie_thumbnail/<id>_thum.png；
+        # 26 代及以前是 graphic/thumbnail/<id>.png —— 两种都要认，
+        # 否则"32 代以前转的歌"在核查里永远显示缺缩略图。
+        for fn in (f"{pad}_thum.png", f"{pad}.png"):
+            q = b / fn
+            if q.exists():
+                thumb = q
+                break
+        if thumb:
             break
     ifs = find([r / "graphic" for r in _mod_roots(contents)]
                + [contents / "data/graphic"], f"{pad}.ifs")
@@ -971,8 +1053,13 @@ def library_status(game_dir: str) -> dict:
     lib = _songlib(game_dir)
     songs = lib.songs()
     out = {"count": len(songs), "ids": sorted(songs), "missing_in_db": [],
+           # missing_in_db 里文件还齐的（写回就能玩）与只剩记录的（写回也玩不了）
+           "writable": [], "no_files": [],
            "incompatible": [], "present": [], "file_report": {},
-           "db": "", "version": None, "lib_dir": str(lib.root)}
+           "db": "", "version": None, "lib_dir": str(lib.root),
+           # 索引损坏被修过时 lib 会写一句原因，界面要显示出来（否则用户看不出
+           # 「我的歌怎么少了几首」）；正常情况是空串
+           "note": getattr(lib, "repair_note", "") or ""}
     if not songs:
         return out
     contents = _contents_of(pathlib.Path(game_dir))
@@ -980,7 +1067,7 @@ def library_status(game_dir: str) -> dict:
     if not db:
         out["missing_in_db"] = sorted(songs)
         return out
-    raw = db.read_bytes()
+    raw = _db_plain(db)                 # 掩码库（omnimix 前 64 字节异或）也能解析
     ver = reapply._header(raw)[0]
     out["db"], out["version"] = str(db), ver
     have = reapply.ids_in_db(raw)
@@ -988,7 +1075,8 @@ def library_status(game_dir: str) -> dict:
     report = {"sound_dir": [], "chart": [], "audio": [], "movie": [], "thumbnail": []}
     for sid in sorted(songs):
         meta = songs[sid]
-        if meta.get("game_version") not in (None, ver):
+        # record_version = 记录格式版本（旧 meta 里叫 game_version，读旧键兜底）
+        if meta.get("record_version", meta.get("game_version")) not in (None, ver):
             out["incompatible"].append(sid)
             continue
         if sid not in have:
@@ -1007,6 +1095,12 @@ def library_status(game_dir: str) -> dict:
             report["thumbnail"].append(sid)
         if sid not in out["missing_in_db"]:
             out["present"].append(sid)
+        elif f["sound"] and f["chart"] and f["audio"]:
+            # 记录还在、文件也齐 → 写回曲库就能玩
+            out["writable"].append(sid)
+        else:
+            # 只剩记录：写回只会造出「列表看得见、选进去弹回列表」的死歌
+            out["no_files"].append(sid)
     out["file_report"] = {k: v for k, v in report.items() if v}
     return out
 
@@ -1056,7 +1150,7 @@ def library_overview(game_dir: str) -> dict:
         out["error"] = "找不到曲库文件"
         return out
 
-    raw = db.read_bytes()
+    raw = _db_plain(db)
     ver = reapply._header(raw)[0]
     ids = reapply.ids_in_db(raw)
     titles = _read_db_ids(db)
@@ -1125,11 +1219,13 @@ def library_overview(game_dir: str) -> dict:
             if sid in seen:
                 continue
             seen.add(sid)
+            rec = lib.record(sid)
             orphans.append({"id": sid,
                             "title": ours_meta.get(sid, {}).get("title")
                             or xml_titles.get(sid) or "（曲名未知）",
                             "size": _dir_size(sub),
-                            "has_record": lib.record(sid) is not None,
+                            "has_record": rec is not None,
+                            "rec_sha": _rec_sha(rec) if rec else "",
                             "from_xml": bool(xml_titles.get(sid))})
     scan_pairs = []
     for r in _mod_roots(contents):
@@ -1146,11 +1242,23 @@ def library_overview(game_dir: str) -> dict:
             if sid in seen:
                 continue
             seen.add(sid)
+            rec = lib.record(sid)
             orphans.append({"id": sid, "title": label, "size": f.stat().st_size,
-                            "has_record": lib.record(sid) is not None,
+                            "has_record": rec is not None,
+                            "rec_sha": _rec_sha(rec) if rec else "",
                             "from_xml": False})
 
-    recoverable = [o for o in orphans if o.get("has_record")]
+    # 三种状态：还在曲库（in_db）／本机库有记录但曲库里没了（recoverable）／
+    # 已弃用不再提示（ignored）。按记录内容哈希匹配：记录一变就重新回到可写回组。
+    ignored_map = _read_ignored(game_dir)
+
+    def _is_ignored(o: dict) -> bool:
+        ent = ignored_map.get(str(o.get("id")))
+        return bool(ent) and ent.get("sha") == o.get("rec_sha")
+
+    recoverable = [o for o in orphans
+                   if o.get("has_record") and not _is_ignored(o)]
+    ignored = [o for o in orphans if o.get("has_record") and _is_ignored(o)]
     others = [o for o in orphans if not o.get("has_record")]
     out.update({
         "ok": True, "version": ver, "db_songs": len(ids),
@@ -1162,16 +1270,96 @@ def library_overview(game_dir: str) -> dict:
             {"key": "omnimix", "label": f"omnimix 追加（{len(third)}）",
              "items": third, "collapsed": True},
             {"key": "recoverable",
-             "label": f"⚠ 本机库有记录、曲库里没有（{len(recoverable)}）",
+             "label": f"⚠ 本机库还留着记录、曲库里已没有（{len(recoverable)}）",
              "items": recoverable, "collapsed": False},
+            {"key": "ignored",
+             "label": f"已弃用、不再提示（{len(ignored)}）",
+             "items": ignored, "collapsed": True},
             {"key": "others",
              "label": f"其它：目录里有、本机库无记录（{len(others)}）",
              "items": others, "collapsed": True},
         ],
-        "ours": ours, "orphans": recoverable + others,
-        "recoverable": recoverable, "others": others,
+        "ours": ours, "orphans": recoverable + ignored + others,
+        "recoverable": recoverable, "ignored": ignored, "others": others,
     })
     return out
+
+
+# ------------------------------------------------------------------ 弃用（不再提示）
+# 「本机库还留着记录、曲库里已没有」这份提示对老玩家是噪音：omni 包更新覆盖过曲库，
+# 我们早就不要那几首了，但记录还留着（还能写回，所以不能删）。
+# 弃用清单只存 song_id + 记录内容哈希：同一 ID 重新转换后记录变了，会自动重新出现。
+IGNORED_NAME = "ignored.json"
+
+
+def _ignored_path(game_dir: str) -> pathlib.Path:
+    return _songlib(game_dir).root / IGNORED_NAME
+
+
+def _rec_sha(rec: bytes) -> str:
+    return hashlib.sha256(rec).hexdigest()
+
+
+def _read_ignored(game_dir: str) -> dict:
+    """读弃用清单（{song_id: {"sha", "at"}}）。文件坏了当空清单：
+
+    这只是「别再提醒」的开关，丢了最多再提醒一次，不值得为它报错。
+    """
+    try:
+        data = json.loads(_ignored_path(game_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = data.get("items") if isinstance(data, dict) else None
+    return items if isinstance(items, dict) else {}
+
+
+def _write_ignored(game_dir: str, items: dict) -> pathlib.Path:
+    p = _ignored_path(game_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps({"version": 1, "items": items}, ensure_ascii=False, indent=2)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return p
+
+
+def ignore_records(game_dir: str, song_ids) -> dict:
+    """把这几首标成「弃用、不再提示」：只写提示开关，记录文件与音源一概不动。"""
+    lib = _songlib(game_dir)
+    items = _read_ignored(game_dir)
+    done, missing = [], []
+    for raw in song_ids:
+        sid = int(raw)
+        rec = lib.record(sid)
+        if not rec:
+            missing.append(sid)
+            continue
+        items[str(sid)] = {"sha": _rec_sha(rec),
+                           "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        done.append(sid)
+    if done:
+        _write_ignored(game_dir, items)
+    return {"ok": bool(done), "ignored": done, "missing": missing}
+
+
+def unignore_records(game_dir: str, song_ids) -> dict:
+    """恢复提示：把这几首从弃用清单里拿掉，它们会回到「可写回」组。"""
+    items = _read_ignored(game_dir)
+    restored = []
+    for raw in song_ids:
+        sid = int(raw)
+        if items.pop(str(sid), None) is not None:
+            restored.append(sid)
+    if restored:
+        _write_ignored(game_dir, items)
+    return {"ok": True, "restored": restored}
 
 
 # ------------------------------------------------------------------ 单曲操作
@@ -1188,12 +1376,12 @@ def reapply_songs(game_dir: str, progress=None) -> dict:
     if not db:
         raise ValueError("找不到曲库文件")
 
-    raw = db.read_bytes()
+    raw = _db_plain(db)
     ver = reapply._header(raw)[0]
     entries, skipped = [], []
     for sid in sorted(songs):
         rec = lib.record(sid)
-        gv = songs[sid].get("game_version")
+        gv = songs[sid].get("record_version", songs[sid].get("game_version"))
         if gv not in (None, ver):
             skipped.append((sid, gv))
             continue
@@ -1201,12 +1389,15 @@ def reapply_songs(game_dir: str, progress=None) -> dict:
             entries.append((sid, rec))
     if skipped and progress:
         progress(f"跳过 {len(skipped)} 首跨代记录：{skipped}")
-    res = reapply.insert_many(db, entries, game_version=ver)
-    _write_merged(contents, songs)
+    res = _insert_records(game_dir, contents, db, entries, ver)
     if progress:
         progress(f"写回完成：{res['used']}")
+    # 槽位被别的歌占着的条目会被 insert_many 跳过（不搬号），要报给用户，
+    # 否则重应用看起来「成功」，实际少了几首（docs/LOGIC.md §8-L21）。
+    skipped_slot = [(int(k), v) for k, v in (res.get("skipped_reason") or {}).items()]
     return {"ok": True, "restored": res, "count": len(entries), "version": ver,
-            "skipped_version": skipped}
+            "skipped_version": skipped, "skipped_slot": skipped_slot,
+            "merged_lost": (res.get("merged") or {}).get("lost") or []}
 
 
 def _record_from_db(db_path: pathlib.Path, song_id: int) -> bytes | None:
@@ -1235,14 +1426,31 @@ def reapply_one(game_dir: str, song_id: int, progress=None) -> dict:
     db = _game_db(contents)
     if not db:
         return {"ok": False, "error": "找不到曲库文件"}
-    ver = reapply._header(_db_plain(db))[0]
-    res = reapply.insert_many(db, [(song_id, rec)], game_version=ver)
-    _write_merged(contents, lib.songs())
-    return {"ok": True, "used": res["used"]}
+    head = _db_head(db)
+    if not head.get("version"):
+        return {"ok": False,
+                "error": f"曲库头读不出来：{head.get('bad') or '未知原因'}"}
+    ver = int(head["version"])
+    res = _insert_records(game_dir, contents, db, [(song_id, rec)], ver)
+    if int(song_id) in (res.get("skipped") or []):
+        # insert_many 只会原地写（allow_move=False）：槽位被别的歌占着时不搬号，
+        # 否则记录里的 song_id 与 sound/<id>/ 对不上，游戏里选进去弹回列表。
+        why = (res.get("skipped_reason") or {}).get(int(song_id), "槽位被别的歌占用")
+        return {"ok": False, "error": f"没能写回 {song_id}：{why}"}
+    return {"ok": True, "used": res["used"], "replaced": res.get("replaced") or [],
+            "merged_lost": (res.get("merged") or {}).get("lost") or []}
 
 
-def _write_merged(contents: pathlib.Path, songs: dict):
-    """重建三个 merged XML（layeredfs 运行时合并，不覆盖原始文件）"""
+def _write_merged(contents: pathlib.Path, songs: dict,
+                  removed: tuple[int, ...] | list[int] = ()) -> dict:
+    """重建三个 merged XML（layeredfs 运行时合并，不覆盖原始文件）
+
+    merged 只按本机库重建：本机库少一条（换了机器、清了 library/）时，旧文件里
+    那条曲名就被覆盖掉了。单一数据源是对的，但不能静默丢——所以这里比对重建前后的
+    ID，把「本来不在这次删除清单里却消失」的号返回给调用方去提示（docs/LOGIC.md §8-L20）。
+    removed: 这次调用本来就要去掉的 ID（删歌/搬走），不算丢失。
+    返回 {"written": 写了几个文件, "lost": [意外消失的 ID]}。
+    """
     from core import reapply
 
     info = _mod_info_dir(contents)
@@ -1253,13 +1461,51 @@ def _write_merged(contents: pathlib.Path, songs: dict):
              "flags": 6} for sid, s in songs.items() if s.get("bga")]
     # 注意：即使列表为空也要写（或删掉旧的），否则删掉最后一首后
     # 旧的 merged XML 还留着它的名字，游戏里会出现一条打不开的幽灵曲目
-    (info / f"{vname}.merged.xml").write_bytes(reapply.build_merged_video(vids))
+    jobs: list[tuple[pathlib.Path, bytes]] = [
+        (info / f"{vname}.merged.xml", reapply.build_merged_video(vids))]
     for kind, field in (("title", "title"), ("artist", "artist")):
         base = (f"music_{kind}_omni" if (info / f"music_{kind}_omni.xml").exists()
                 else f"music_{kind}_yomi")
         ents = [{"id": sid, "yomi": s.get(field, "")} for sid, s in songs.items()
                 if s.get(field)]
-        (info / f"{base}.merged.xml").write_bytes(reapply.build_merged_yomi(ents))
+        jobs.append((info / f"{base}.merged.xml", reapply.build_merged_yomi(ents)))
+    gone = {int(x) for x in removed}
+    lost: set[int] = set()
+    for path, payload in jobs:
+        if path.is_file():
+            try:
+                old = reapply.merged_entry_ids(path.read_bytes())
+            except OSError:
+                old = set()
+            lost |= old - reapply.merged_entry_ids(payload) - gone
+        path.write_bytes(payload)
+    return {"written": len(jobs), "lost": sorted(lost)}
+
+
+def _sync_merged(game_dir: str, contents: pathlib.Path,
+                 removed: tuple[int, ...] | list[int] = ()) -> dict:
+    """重建三个 merged XML；失败只吞掉（删歌/写回都不该因为 XML 写不出来而报错）。
+
+    返回 _write_merged 的结果（含 lost），失败时给空结构。
+    """
+    try:
+        return _write_merged(contents, _songlib(game_dir).songs(), removed=removed)
+    except Exception:                                          # noqa: BLE001
+        return {"written": 0, "lost": []}
+
+
+def _insert_records(game_dir: str, contents: pathlib.Path, db: pathlib.Path,
+                    entries: list[tuple[int, bytes]], ver: int) -> dict:
+    """把记录写进游戏曲库并重建 merged —— reapply_songs / reapply_one 共用。
+
+    以前两边各写一遍「insert_many(..., game_version=ver) + _write_merged」，
+    改一处忘另一处就会出现「全量写回重建了 XML、单曲部署没重建」这类不一致。
+    """
+    from core import reapply
+
+    res = reapply.insert_many(db, entries, game_version=ver)
+    res["merged"] = _sync_merged(game_dir, contents)
+    return res
 
 
 def delete_song_files(game_dir: str, song_id: int, progress=None) -> dict:
@@ -1289,6 +1535,12 @@ def delete_song_files(game_dir: str, song_id: int, progress=None) -> dict:
 
 def remove_song(game_dir: str, song_id: int, drop_library: bool = True,
                 drop_files: bool = False, progress=None) -> dict:
+    """把一首歌从游戏里摘掉（服务层的组合操作）。
+
+    drop_library=True → 曲库记录（core.reapply.remove_song，改字节立即生效）
+    + 本机库副本 + 部署清单；drop_files=True 再删 sound/movie/graphic 资源。
+    返回 {"ok": 曲库记录是否删掉, "removed": 删掉的资源文件}。
+    """
     from core import reapply
 
     contents = _contents_of(pathlib.Path(game_dir))
@@ -1304,11 +1556,10 @@ def remove_song(game_dir: str, song_id: int, drop_library: bool = True,
     if drop_library:
         _songlib(game_dir).remove_song(song_id)
         _drop_from_manifest(contents, song_id)      # 部署清单也要同步
-    try:
-        _write_merged(contents, _songlib(game_dir).songs())
-    except Exception:                                          # noqa: BLE001
-        pass
-    return {"ok": ok, "removed": removed}
+    # 这次删的 ID 应该从 merged 里消失，不算「丢失」（docs/LOGIC.md §8-L20）
+    merged = _sync_merged(game_dir, contents, removed=[song_id])
+    return {"ok": ok, "removed": removed,
+            "merged_lost": merged.get("lost") or []}
 
 
 def _drop_from_manifest(contents: pathlib.Path, song_id: int):
@@ -1351,19 +1602,42 @@ def orphan_preview(game_dir: str, song_id: int) -> dict:
 
 
 # ------------------------------------------------------------------ 转换 / 部署
+@dataclasses.dataclass
+class ConvertOptions:
+    """convert_song 的可选开关（folder / db_path / staging / picks 之外的都在这里）。
+
+    分三组：目标曲库（放哪个 mod、哪个库名、字体、本机库根）、歌曲元数据、产物开关。
+    新增开关只改这个 dataclass，不要再把 convert_song 的形参列表拉长（docs/LOGIC.md L36）。
+    """
+    # 目标曲库
+    origin_folder: str = "SUBSTREAM"        # 放哪个 IIDX 文件夹 → 决定 ID 号段
+    mod_dir: str = "omnimix"
+    music_db_name: str = "music_omni.bin"
+    font_index: int | None = None
+    lib_root: str | None = None             # 本机库根；空 = 按游戏安装推
+    # 歌曲元数据
+    title: str | None = None
+    artist: str | None = None
+    genre: str | None = None
+    subtitle: str = ""
+    song_id: int | None = None              # 指定 ID（复用）；空 = 按号段自动分配
+    id_top: int | None = None
+    # 产物开关
+    with_preview: bool = True
+    with_thumb: bool = True             # 转换页「封面」勾选框：关掉就不写选曲缩略图
+    with_bga: bool = True
+    bake_poor: bool = False
+    thumb_override: str | None = None
+    audio_mode: str = "keysound"
+    # 等级来源，只有两个合法值（§8-L15）：density=按物量推荐（GUI 用的就是它）、
+    # author=用 BMS 里写的 #PLAYLEVEL。认不出的值会被 convert 警告并退回 author。
+    level_mode: str = "density"
+
+
 def convert_song(folder: str, db_path: str, staging: str, picks: list[dict],
-                 origin_folder: str = "SUBSTREAM",
-                 mod_dir: str = "omnimix",
-                 music_db_name: str = "music_omni.bin",
-                 font_index: int | None = None,
-                 title: str | None = None, artist: str | None = None,
-                 genre: str | None = None, song_id: int | None = None,
-                 with_preview: bool = True, with_bga: bool = True,
-                 audio_mode: str = "keysound", level_mode: str = "density",
-                 id_top: int | None = None, subtitle: str = "",
-                 lib_root: str | None = None, bake_poor: bool = False,
-                 thumb_override: str | None = None, progress=None) -> dict:
-    """转换一首歌到暂存区（不动游戏目录）"""
+                 opts: ConvertOptions | None = None, progress=None) -> dict:
+    """转换一首歌到暂存区（不动游戏目录）；可选开关全在 ConvertOptions 里"""
+    o = opts or ConvertOptions()
     st = pathlib.Path(staging)
     if st.exists():
         shutil.rmtree(st, ignore_errors=True)
@@ -1378,18 +1652,19 @@ def convert_song(folder: str, db_path: str, staging: str, picks: list[dict],
 
     rep = convert_mod.convert(
         folder=pathlib.Path(folder), db_path=dbp, out_dir=st,
-        song_id=song_id, title=title, artist=artist, genre=genre,
-        with_preview=with_preview, audio_mode=audio_mode,
-        level_mode=level_mode, pick_spec=pick_spec,
-        bake_bga=with_bga, id_top=id_top, meta_root=meta_root,
-        subtitle=subtitle or "",
-        lib_root=pathlib.Path(lib_root) if lib_root else lib_root_for(str(contents)),
-        bake_poor=bake_poor,
-        origin_version=_origin_index(origin_folder),
-        font_index=font_index,
-        mod_dir=mod_dir,
-        music_db_name=music_db_name,
-        thumb_source=pathlib.Path(thumb_override) if thumb_override else None,
+        song_id=o.song_id, title=o.title, artist=o.artist, genre=o.genre,
+        with_preview=o.with_preview, audio_mode=o.audio_mode,
+        level_mode=o.level_mode, pick_spec=pick_spec,
+        bake_bga=o.with_bga, id_top=o.id_top, meta_root=meta_root,
+        with_thumb=o.with_thumb,
+        subtitle=o.subtitle or "",
+        lib_root=pathlib.Path(o.lib_root) if o.lib_root else lib_root_for(str(contents)),
+        bake_poor=o.bake_poor,
+        origin_version=_origin_index(o.origin_folder),
+        font_index=o.font_index,
+        mod_dir=o.mod_dir,
+        music_db_name=o.music_db_name,
+        thumb_source=pathlib.Path(o.thumb_override) if o.thumb_override else None,
         progress=progress or (lambda *a, **k: None))
     out = rep.to_dict()
     if picks and all(int(x["slot"]) >= 6 for x in picks):
@@ -1463,6 +1738,24 @@ def _mod_manifest_path(contents: pathlib.Path) -> pathlib.Path:
     return contents / "data_mods" / deployed / MANIFEST_NAME
 
 
+def _manifest_for_read(contents: pathlib.Path) -> pathlib.Path:
+    """找部署清单：先当前部署目录，再历史两处。
+
+    写入口是 _mod_manifest_path（原版模式 = data_mods/bms2iidx），
+    但旧版本只往 data_mods/omnimix 里写，所以读的时候两处都要找，
+    否则"原版模式下刚部署完，界面却显示没有部署记录"。
+    """
+    cands = [_mod_manifest_path(contents)]
+    for mod in ("omnimix", "bms2iidx"):
+        q = contents / "data_mods" / mod / MANIFEST_NAME
+        if q not in cands:
+            cands.append(q)
+    for q in cands:
+        if q.exists():
+            return q
+    return cands[0]
+
+
 def _deploy_target(contents: pathlib.Path) -> tuple[str, str]:
     """返回 (mod 目录名, 曲库文件名)。
 
@@ -1472,28 +1765,81 @@ def _deploy_target(contents: pathlib.Path) -> tuple[str, str]:
       3) 都没有 → 原版模式（music_data.bin，写到我们自己的 bms2iidx 目录）
     """
     env = read_env(str(contents))
-    has_omni_db = any(
-        (contents / f"data_mods/omnimix/info/{s}/music_omni.bin").exists()
-        for s in (0, 1)) or (contents / "data/info/0/music_omni.bin").exists()
-    if env.get("omnifix_loaded") and has_omni_db:
-        return env.get("deploy_mod_dir") or "omnimix", "music_omni.bin"
-    if env.get("omnifix_loaded") and not has_omni_db:
-        # 日志是上一次启动留下的（omni 目录被改名/删掉）→ 不能写 omni 库
-        return "bms2iidx", "music_data.bin"
+    if env.get("deploy_decided"):
+        # 「游戏读哪份曲库」只由 read_env 一处决定（日志里能看到 hook 列表时）：
+        #   omnifix 加载 → omni 库；只关掉 omnifix、omni 目录还在 → 本体库，
+        #   否则会出现"程序写 omni 库、游戏读本体库"，部署完看不到歌。
+        return env.get("deploy_mod_dir") or "bms2iidx", \
+            env.get("music_db_name") or "music_data.bin"
 
-    # 日志能读到 hook 列表时，以“omnifix 有没有加载”为准：
-    # 只关掉 omnifix、omni 目录还在的情况（模拟原版）也必须走 music_data.bin，
-    # 否则会出现“程序写 omni 库、游戏读本体库”，部署完看不到歌。
-    hooks_known = bool(env.get("loaded_hooks") or env.get("hooks"))
-    if hooks_known:
-        return "bms2iidx", "music_data.bin"
-
-    # 读不到日志（还没启动过游戏）时才退回“看文件在不在”
+    # 读不到日志（还没启动过游戏），或日志里根本没提 hook —— 依据不足，
+    # 退回"看文件在不在"（与 2026-11-07 的行为一致）。
     has_omni = any((contents / f"data_mods/omnimix/info/{s}/music_omni.bin").exists()
                    for s in (0, 1)) or (contents / "data/info/0/music_omni.bin").exists()
     if has_omni:
         return "omnimix", "music_omni.bin"
     return "bms2iidx", "music_data.bin"
+
+
+def env_conflicts(contents: pathlib.Path) -> list[str]:
+    """四套「游戏到底读哪份曲库」的推断互相对账（只报告，不改任何行为）。
+
+    §9.3 第 8 项：read_env() 靠 log.txt 推、_deploy_target() 又独立重算一遍、
+    _db_candidates() 按 prio 排、_mod_roots() 再从部署目标推目录。日志过期、
+    换 spice2x 配置、装过又卸了 omni 时这四套可能给出不同答案 —— 以前是静默
+    各写各的，部署完才发现「写进去了游戏不读」。这里把分歧写成一句话，由
+    probe_target 交给界面；先观察一段再决定收哪套。
+
+    返回空列表 = 四套答案一致。
+    """
+    contents = pathlib.Path(contents)
+    out: list[str] = []
+    env = read_env(str(contents))
+    tgt_mod, tgt_dbn = _deploy_target(contents)
+
+    if env.get("log_exists"):
+        log_mod = env.get("deploy_mod_dir") or ""
+        log_dbn = env.get("music_db_name") or ""
+        if log_mod and (log_mod != tgt_mod or log_dbn != tgt_dbn):
+            out.append(f"log.txt 推断应写 data_mods/{log_mod}/{log_dbn}，"
+                       f"但部署目标算成 data_mods/{tgt_mod}/{tgt_dbn}")
+        used = env.get("mod_dir") or ""
+        if used and used != tgt_mod:
+            out.append(f"log.txt 里 layeredfs 实际挂的挂载点是 data_mods/{used}，"
+                       f"部署却写 data_mods/{tgt_mod}（写进去游戏也不会读）")
+
+    info = _game_db_info(contents)
+    rel = info.get("rel") or ""
+    if not rel:
+        # _db_candidates 只扫 omnimix / bms2iidx；日志里的部署目录被改过名时，
+        # 库就在一个“没人看”的 mod 目录里 —— 这种要单独说一句。
+        others = [q for q in sorted(contents.glob("data_mods/*/info/*/music_*.bin"))
+                  if len(q.relative_to(contents).parts) >= 3
+                  and q.relative_to(contents).parts[1] not in ("omnimix", "bms2iidx")]
+        if not others:
+            out.append("找不到任何可读的曲库文件，部署目标无从校验")
+        for q in others:
+            out.append(f"发现 {q.relative_to(contents).as_posix()}，"
+                       "但它所在目录不在候选清单（omnimix/bms2iidx）里")
+        return out
+
+    m = re.match(r"data_mods/([^/]+)/info/(\d)/", rel)
+    if m:
+        win_mod, win_slot = m.group(1), int(m.group(2))
+        win_name = rel.rsplit("/", 1)[-1]
+        if win_mod != tgt_mod or win_name != tgt_dbn:
+            out.append(f"游戏实际会读 {rel}，但部署目标是 "
+                       f"data_mods/{tgt_mod}/{tgt_dbn}（记录会写进游戏不读的库）")
+        ver = info.get("version")
+        if isinstance(ver, int):
+            want_slot = info_slot_of(ver)
+            if win_slot != want_slot:
+                out.append(f"{rel} 放在 info/{win_slot}，"
+                           f"但 v{ver} 按官方规则应在 info/{want_slot}")
+    elif rel.startswith("data/info/"):
+        out.append(f"游戏实际会读本体曲库 {rel}（mod 目录里没有可用的库；"
+                   "没有 ifs_hook 时部署不会生效）")
+    return out
 
 
 def deploy(staging: str, game_dir: str, report: dict | None = None,
@@ -1604,8 +1950,13 @@ def deploy(staging: str, game_dir: str, report: dict | None = None,
     return {"ok": True, "copied": copied, "manifest": str(man_path), "song_id": sid}
 
 
-def deploy_queue(staging: str, game_dir: str, song_ids: list, progress=None) -> dict:
-    """一次部署多首：逐首并入曲库（不用整库覆盖，先部署的不会被后部署的盖掉）"""
+def deploy_queue(staging: str, game_dir: str, song_ids: list, progress=None,
+                 should_stop=None) -> dict:
+    """一次部署多首：逐首并入曲库（不用整库覆盖，先部署的不会被后部署的盖掉）
+
+    should_stop：每首之前问一次「还要继续吗」。True 就停在两首之间，
+    返回的 cancelled 是没部署的那些 ID（正在写的那一首不能中途打断）。
+    """
     ids = [int(s) for s in (song_ids or []) if str(s).isdigit()]
     if not ids:
         return {"ok": False, "error": "没有可部署的歌曲 ID"}
@@ -1619,17 +1970,82 @@ def deploy_queue(staging: str, game_dir: str, song_ids: list, progress=None) -> 
         if progress:
             progress(f"自动备份失败（继续部署）：{e}")
 
-    copied, failed = [], []
+    copied, failed, deployed, cancelled = [], [], [], []
     for i, sid in enumerate(ids, 1):
+        if should_stop and should_stop():
+            cancelled = ids[i - 1:]
+            break
         if progress:
             progress(f"部署 {i}/{len(ids)}：{sid}")
         r = deploy_one(staging, game_dir, sid, progress=progress)
         if r.get("ok"):
             copied += r.get("copied") or []
+            deployed.append(sid)          # 只有真成功的那几首才能被界面标「已部署」
         else:
             failed.append({"id": sid, "error": r.get("error", "未知错误")})
     return {"ok": not failed, "copied": copied, "failed": failed,
-            "song_ids": ids}
+            "deployed": deployed, "cancelled": cancelled, "song_ids": ids}
+
+
+def _carry_poor_flags(stg_db: pathlib.Path, game_db: pathlib.Path, song_id: int) -> bool:
+    """把暂存库里的坏判层开关带到游戏库。
+
+    reapply_one 只写本机库的 .rec（转换时生成，里面没有 afp 字段），
+    所以 0x6B0/0x6B4 必须在部署时单独补——否则坏判层包生成了也不会生效。
+    """
+    import struct
+
+    from core import poor
+
+    rec = _record_from_db(stg_db, song_id)
+    if not rec or len(rec) < 0x6B8:
+        return False
+    flag = struct.unpack_from("<H", rec, 0x6B0)[0]      # 图层号只有 2 字节
+    if not flag:
+        return False
+    return poor.set_layer_flags(game_db, song_id, flag, "00")
+
+
+def _song_rel_files(root: pathlib.Path, song_id: int) -> list[pathlib.Path]:
+    """列出 root 下属于这首歌的资源（相对 root 的路径）。
+
+    规则在 core.songfiles（部署/合并与回收/还原共用一份，§9.3 第 6 项）：
+    以前这里用 rglob + 内联判断，回收那边又是另一套，结果是 32 代及以前的
+    graphic/thumbnail/<id>.png 转换写了、部署却漏了。
+    """
+    return songfiles.rel_files(pathlib.Path(root), int(song_id))
+
+
+def merge_staging(src: str, dst: str, song_id: int) -> list:
+    """把 src 里属于这首歌的资源搬进 dst。
+
+    队列里每首都会清空自己的 staging（convert_song 开头 rmtree），所以不能
+    共用一个目录；每首转到自己的子目录，转完并到常驻暂存区，部署时一次能
+    拿到全部歌的资源。用 move 而不是 copy：.2dx 动辄上百 MB。
+    """
+    sp, dp = pathlib.Path(src), pathlib.Path(dst)
+    moved = []
+    for rel in _song_rel_files(sp, song_id):
+        a, b = sp / rel, dp / rel
+        b.parent.mkdir(parents=True, exist_ok=True)
+        if b.exists():
+            b.unlink()
+        shutil.move(str(a), str(b))
+        moved.append(rel.as_posix())
+    return moved
+
+
+def _rollback_copied(contents: pathlib.Path, copied: list[str]) -> None:
+    """把本次刚复制进游戏目录的文件删掉（复制失败/记录写不进去时用）
+
+    只删"这一趟复制的"，别动同名旧文件以外的任何东西；删不掉就算了，
+    报错优先（残留文件的后果是游戏里多一首打不开的歌，比整次部署失败轻）。
+    """
+    for rel_s in copied:
+        try:
+            contents.joinpath(*pathlib.Path(rel_s).parts).unlink()
+        except OSError:
+            pass
 
 
 def deploy_one(staging: str, game_dir: str, song_id: int, progress=None) -> dict:
@@ -1653,28 +2069,32 @@ def deploy_one(staging: str, game_dir: str, song_id: int, progress=None) -> dict
     sid = int(song_id)
     pat = f"{sid:05d}"
     copied = []
-    for src in sorted(base.rglob("*")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(st)
-        posix = rel.as_posix()
-        parts = rel.parts
-        keep = (
-            # rel 形如 data_mods/omnimix/<area>/…，area 在 parts[2]
-            (len(parts) >= 5 and parts[2] == "sound" and parts[3] == pat)          # sound/<id>/…
-            or (len(parts) == 4 and parts[2] == "graphic" and parts[3] == f"{pat}.ifs")
-            or (len(parts) >= 5 and parts[2] == "graphic" and parts[3] == "movie_thumbnail"
-                and parts[4].startswith(f"{pat}_"))
-            or (len(parts) >= 4 and parts[2] == "movie" and parts[3].startswith(pat))
-        )
-        if not keep:
-            continue
-        dst = contents.joinpath(*parts)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        copied.append(posix)
-        if progress:
-            progress(f"复制 {posix}")
+    try:
+        for rel in _song_rel_files(st, sid):
+            src = st / rel
+            dst = contents.joinpath(*rel.parts)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied.append(rel.as_posix())
+            if progress:
+                progress(f"复制 {copied[-1]}")
+    except BaseException as exc:                               # noqa: BLE001
+        # 拷到一半失败（磁盘满/文件被占用）：把这次已经落地的文件删掉，
+        # 别在游戏目录里留下"有音源没谱面"的半套资源（§8-L18）。
+        _rollback_copied(contents, copied)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return {"ok": False, "copied": [], "song_id": sid,
+                "error": (f"复制资源失败（已回滚 {len(copied)} 个文件）："
+                          f"{type(exc).__name__}: {exc}")}
+
+    if not copied:
+        # 只写记录、不复制资源 = 曲目列表里能看到、选进去却弹回列表的半首歌。
+        # 暂存区被下一首清空过就会这样，宁可报错也别把残废记录写进曲库。
+        return {"ok": False, "copied": [],
+                "error": (f"暂存区里找不到 {pat} 的谱面/音源文件"
+                          f"（sound/{pat}/、movie/{pat}*、graphic/{pat}.ifs 都没有）。"
+                          f"只写记录会让这首歌进了列表却打不开；请把这首重新转换后再部署。")}
 
     res = reapply_one(str(contents), sid)
     if not res.get("ok"):
@@ -1687,10 +2107,18 @@ def deploy_one(staging: str, game_dir: str, song_id: int, progress=None) -> dict
             stg_db = base / "info/0" / _dbn
         rec = _record_from_db(stg_db, sid) if db_now and stg_db.exists() else None
         if not rec:
+            # 记录写不进去 = 这些资源在游戏里没有主人：和复制失败一样回滚，
+            # 否则每点一次"部署"就在游戏目录里堆一份没人用的音源（§8-L18）。
+            _rollback_copied(contents, copied)
             return {"ok": False, "error": res.get("error", "写回曲库失败"),
-                    "copied": copied}
+                    "copied": []}
         ver = reapply._header(_db_plain(db_now))[0]
-        reapply.insert_many(db_now, [(sid, rec)], game_version=ver)
+        res2 = reapply.insert_many(db_now, [(sid, rec)], game_version=ver)
+        if sid in (res2.get("skipped") or []):
+            why = (res2.get("skipped_reason") or {}).get(sid, "槽位被别的歌占用")
+            _rollback_copied(contents, copied)
+            return {"ok": False, "copied": [], "song_id": sid,
+                    "error": f"没能写回 {sid} 的记录（资源已回滚）：{why}"}
         songs = _songlib(str(_contents_of(pathlib.Path(game_dir)))).songs()
         try:
             info = MusicDB(stg_db).find(sid) or {}
@@ -1698,8 +2126,21 @@ def deploy_one(staging: str, game_dir: str, song_id: int, progress=None) -> dict
                                "artist": info.get("artist", "")}
         except Exception:                                      # noqa: BLE001
             pass
-        _write_merged(_contents_of(pathlib.Path(game_dir)), songs)
-        res = {"ok": True, "used": None, "fallback": "staged-db"}
+        merged = _write_merged(_contents_of(pathlib.Path(game_dir)), songs)
+        res = {"ok": True, "used": None, "fallback": "staged-db",
+               "merged_lost": merged.get("lost") or []}
+    # 坏判层开关：.rec 里没有 afp 字段，必须从暂存库的原始记录搬过来
+    stg_db = base / "info" / str(info_slot_of(0)) / _dbn
+    if not stg_db.exists():
+        stg_db = base / "info/0" / _dbn
+    gdb = _game_db(contents)
+    if stg_db.exists() and gdb:
+        try:
+            _carry_poor_flags(stg_db, gdb, sid)
+        except Exception as e:                                  # noqa: BLE001
+            if progress:
+                progress(f"⚠ 坏判层开关没带过去：{e}")
+
     return {"ok": True, "song_id": sid, "copied": copied, "used": res.get("used"),
             "fallback": res.get("fallback")}
 
@@ -1861,44 +2302,12 @@ def trash_root(contents: pathlib.Path) -> pathlib.Path:
 
 
 def song_file_paths(contents: pathlib.Path, song_id: int, bga: str = "") -> list[pathlib.Path]:
-    """这首歌在游戏目录里可能占用的资源（存在的才返回）"""
-    sid = f"{int(song_id):05d}"
-    out: list[pathlib.Path] = []
-    for rel in (f"sound/{sid}", f"sound/{sid}.ifs",
-                f"graphic/{sid}.ifs",
-                f"graphic/movie_thumbnail/{sid}_thum.png",
-                f"graphic/thumbnail/{sid}.png"):
-        for r in _mod_roots(contents):
-            q = r / rel
-            if q.exists() and q not in out:
-                out.append(q)
-    for rel in (f"data/sound/{sid}", f"data/sound/{sid}.ifs",
-                f"data/graphic/{sid}.ifs",
-                f"data/graphic/movie_thumbnail/{sid}_thum.png",
-                f"data/graphic/thumbnail/{sid}.png"):
-        q = contents / rel
-        if q.exists() and q not in out:
-            out.append(q)
-    # 影片按曲库 bga 字段
-    names = {bga, str(int(song_id)), sid}
-    movie_dirs = [contents / "data/movie"] + [r / "movie" for r in _mod_roots(contents)]
-    for d in movie_dirs:
-        if not d.is_dir():
-            continue
-        for ptrn in names:
-            if not ptrn:
-                continue
-            for ext in (".mp4", ".wmv", ".m4v"):
-                q = d / f"{ptrn}{ext}"
-                if q.exists():
-                    out.append(q)
-    # omni 目录里的同名资源也算
-    for rel in (f"data_mods/omnimix/sound/{sid}",
-                f"data_mods/omnimix/graphic/{sid}.ifs"):
-        q = contents / rel
-        if q.exists():
-            out.append(q)
-    return out
+    """这首歌在游戏目录里占用的资源（存在的才返回、已去重）。
+
+    规则在 core.songfiles —— 与部署/合并用的是同一份（§9.3 第 6 项）。
+    去重很要紧：同一个目录进两次，trash_song 会把它搬两遍，第二次源已不在就崩在半路。
+    """
+    return songfiles.entries_for(pathlib.Path(contents), int(song_id), bga)
 
 
 def trash_song(game_dir: str, song_id: int, drop_record: bool = True,
@@ -1914,7 +2323,7 @@ def trash_song(game_dir: str, song_id: int, drop_record: bool = True,
     db = _game_db(contents)
     if not db:
         return {"ok": False, "error": "找不到曲库文件"}
-    raw = db.read_bytes()
+    raw = _db_plain(db)
     ids = reapply.ids_in_db(raw)
     sid = int(song_id)
     # 取 bga 名（用于找影片）
@@ -1940,6 +2349,8 @@ def trash_song(game_dir: str, song_id: int, drop_record: bool = True,
     moved: list[dict] = []
     if drop_files:
         for src in song_file_paths(contents, sid, bga):
+            if not src.exists():       # 父目录先被整个搬走后，子项就不用再动了
+                continue
             rel = src.relative_to(contents)
             dst = target / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1948,15 +2359,18 @@ def trash_song(game_dir: str, song_id: int, drop_record: bool = True,
             if progress:
                 progress(f"移动 {rel.as_posix()}")
 
+    merged_after: dict = {"written": 0, "lost": []}
     removed_record = False
     if drop_record and sid in ids:
         removed_record = reapply.remove_song(db, sid)
         if removed_record:
             _drop_from_manifest(contents, sid)
-            try:
-                _write_merged(contents, _songlib(game_dir).songs())
-            except Exception:                                  # noqa: BLE001
-                pass
+            # 本机库副本也要删：留着它 merged 会继续列出这首（记录和资源都进了回收区），
+            # 之后再点「重应用」还会把记录写回去，变成点不进去的残废曲目。
+            # 还原靠回收区里的 record.bin，不依赖本机库（见 trash_restore）。
+            _songlib(game_dir).remove_song(sid)
+            # 删掉的这首从 merged 里消失是预期，不算丢失（docs/LOGIC.md §8-L20）
+            merged_after = _sync_merged(game_dir, contents, removed=[sid])
 
     if rec_bytes:
         (target / "record.bin").write_bytes(rec_bytes)
@@ -1967,7 +2381,8 @@ def trash_song(game_dir: str, song_id: int, drop_record: bool = True,
     (target / "manifest.json").write_text(
         json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"ok": True, "trash": str(target), "files": len(moved),
-            "record_removed": removed_record, "title": title}
+            "record_removed": removed_record, "title": title,
+            "merged_lost": merged_after.get("lost") or []}
 
 
 def trash_list(contents: pathlib.Path) -> list[dict]:
@@ -2043,10 +2458,16 @@ def purge_songs(game_dir: str, song_ids, drop_record: bool = True,
         except Exception as e:                                 # noqa: BLE001
             failed.append((sid, str(e)))
             continue
-        if r:
+        # remove_song 返回的是字典（永远为真），不能像以前那样 `if r:` 就算成功。
+        # 判据跟调用方要的东西对齐：要删记录就看记录删掉没，只删文件就看有没有删到东西。
+        rec_ok = bool(r.get("ok"))
+        files_ok = bool(r.get("removed"))
+        if (rec_ok if drop_record else files_ok):
             ok.append(sid)
         else:
-            failed.append((sid, "这首歌不在曲库里，且没有可删文件"))
+            why = r.get("error") or ("曲库里已经找不到这首歌的记录" if drop_record
+                                     else "这首歌没有可删的资源文件")
+            failed.append((sid, why))
     return {"ok": not failed, "done": len(ok), "ids": ok, "failed": failed}
 
 
@@ -2087,19 +2508,26 @@ def trash_restore(contents: pathlib.Path, name: str, progress=None) -> dict:
         from core import reapply
         db = _game_db(contents)
         if db:
-            raw = db.read_bytes()
+            from core import dbmask
+            raw, masked = dbmask.read_db(db)       # 掩码库要按原样写回，否则游戏读不了
             ver = reapply._header(raw)[0]
             try:
                 # 必须写回原槽号（= 歌曲 ID）：insert_many 只会挑当前号段的空槽，
                 # 老曲会被挪到 34xxx，槽号就错位了
                 raw_new, _idx = reapply.insert_record(
                     raw, rec_file.read_bytes(), int(sid), ver)
-                db.write_bytes(raw_new)
+                dbmask.write_db(db, raw_new, masked)
                 record_restored = True
+                # 记录回来了，本机库也要补一份：否则 merged 里没有这首的曲名，
+                # 下次任何一次重建都会把它漏掉，重应用也不会再写它。
                 try:
-                    _write_merged(contents, _songlib(str(contents.parent)).songs())
+                    _songlib(str(contents)).save_song(
+                        int(sid), rec_file.read_bytes(),
+                        {"title": man.get("title", ""), "artist": "", "genre": "",
+                         "bga": man.get("bga", ""), "record_version": ver, "yomi": ""})
                 except Exception:                              # noqa: BLE001
                     pass
+                _sync_merged(str(contents), contents)
             except Exception as e:                             # noqa: BLE001
                 return {"ok": False, "error": f"写回曲库失败：{e}",
                         "restored": restored}
@@ -2119,9 +2547,6 @@ def _origin_index(name) -> int:
 
 def _active_slot(contents: pathlib.Path) -> int:
     """当前代曲库所在槽（0 或 1）。读不到就按 0 处理。"""
-    import inspect
-    if inspect.stack()[1].function in ("_omni_info_dir", "_base_info_dir"):
-        pass
     info = _game_db_info(contents)
     if info.get("version"):
         return info_slot_of(info["version"])

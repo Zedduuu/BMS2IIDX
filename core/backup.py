@@ -46,6 +46,14 @@ def _now() -> str:
     return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
+def _check_id(backup_id: str) -> bool:
+    """备份目录名只能是 root 下的一个普通目录名（挡住 "../.." 这类越界名）"""
+    name = str(backup_id or "").strip()
+    if not name or name in (".", ".."):
+        return False
+    return not any(c in name for c in ("/", "\\", ":", "*", "?", '"', "<", ">", "|"))
+
+
 class BackupManager:
     def __init__(self, root: str | pathlib.Path, contents: pathlib.Path):
         self.root = pathlib.Path(root)
@@ -70,9 +78,18 @@ class BackupManager:
         return out
 
     # ---------------------------------------------------------------- 备份
+    def _new_id(self) -> str:
+        """同一秒内多次备份不能撞同一个目录（撞了会覆盖掉前一份 manifest 与文件）"""
+        base = _now()
+        bid, n = base, 1
+        while (self.root / bid).exists():
+            n += 1
+            bid = f"{base}_{n}"
+        return bid
+
     def snapshot(self, label: str = "", song_ids: list[int] | None = None,
                  progress=None) -> dict:
-        bid = _now()
+        bid = self._new_id()
         dest = self.root / bid
         dest.mkdir(parents=True, exist_ok=True)
         files = []
@@ -101,7 +118,13 @@ class BackupManager:
     # ---------------------------------------------------------------- 恢复
     def restore(self, backup_id: str, remove_song_ids: list[int] | None = None,
                 progress=None) -> dict:
-        """只还原数据文件；不动歌曲资源（remove_song_ids 参数保留但不再使用）"""
+        """只还原数据文件；不动歌曲资源（remove_song_ids 参数保留但不再使用）
+
+        逐文件比对 manifest 里的 sha256：备份文件自己坏了就跳过并记进 mismatched，
+        宁可少还原一个文件，也不把损坏的曲库盖到正在用的上面。
+        """
+        if not _check_id(backup_id):
+            raise ValueError(f"备份名不合法：{backup_id!r}")
         src_dir = self.root / backup_id
         man_path = src_dir / "manifest.json"
         if not man_path.exists():
@@ -109,11 +132,17 @@ class BackupManager:
         man = json.loads(man_path.read_text(encoding="utf-8"))
 
         pre = self.snapshot(label=f"restore-before-{backup_id}")
-        restored = []
+        restored, mismatched = [], []
         for item in man.get("files", []):
             rel = item["path"]
             src = src_dir / rel
             if not src.exists():
+                continue
+            want = str(item.get("sha256") or "")
+            if want and _sha(src) != want:
+                mismatched.append(rel)
+                if progress:
+                    progress(f"跳过损坏的备份文件 {rel}（校验值不符）")
                 continue
             dst = self.contents / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -121,9 +150,12 @@ class BackupManager:
             restored.append(rel)
             if progress:
                 progress(f"恢复 {rel}")
-        return {"restored": restored, "removed": [], "pre_snapshot": pre["id"]}
+        return {"restored": restored, "removed": [], "pre_snapshot": pre["id"],
+                "mismatched": mismatched}
 
     def delete(self, backup_id: str) -> bool:
+        if not _check_id(backup_id):
+            return False
         d = self.root / backup_id
         if not d.is_dir():
             return False

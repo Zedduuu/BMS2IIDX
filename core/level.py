@@ -76,3 +76,34 @@ def recommend(notes: int, seconds: float, ticks: list[int] | None = None) -> tup
     return max(1, min(12, round(lf))), round(lf, 2), round(sc, 3)
 
 
+def busiest_side(sides: dict[int, list[int]], seconds: float) -> tuple[int, list[int]]:
+    """挑「较难的一侧」：两侧各算一次推荐，返回 (音符数, tick 列表)。
+
+    比较用的是连续等级（含峰值），不是音符数 —— 音符少但挤在几秒里的一侧更难。
+    """
+    best: tuple[float, int, list[int]] | None = None
+    for ticks in (sides or {}).values():
+        cand = list(ticks)
+        _lv, cont, _dens = recommend(len(cand), seconds, cand)
+        if best is None or cont > best[0]:
+            best = (cont, len(cand), cand)
+    if best is None:
+        return 0, []
+    return best[1], best[2]
+
+
+def recommend_busiest(sides: dict[int, list[int]], seconds: float) -> tuple[int, float, float]:
+    """DP 谱面：两侧各算一次推荐，取更难的那一侧当整首的参考（docs/LOGIC.md §8-L10）。
+
+    直接拿两侧总数算会把等级打满：总数天然是单侧的 2 倍，等于凭空多 3-4 级。
+    难度标注本来就是「每只手要扛多少」，所以按单侧估；但「按音符数选最多的一侧」
+    也不够 —— 一侧音符多却铺得很开、另一侧音符少却挤在几秒里，难的是后者。
+    所以两侧各算一次（各自带峰值），取连续等级更高的那个。
+    sides: {side: [tick, ...]}（side 0=P1、1=P2）。
+    """
+    count, ticks = busiest_side(sides, seconds)
+    if count <= 0:
+        return recommend(0, seconds, [])
+    return recommend(count, seconds, ticks)
+
+

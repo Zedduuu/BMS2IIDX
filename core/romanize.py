@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import re
+
 # 初声（19）
 _INIT = ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "",
          "j", "jj", "ch", "k", "t", "p", "h"]
@@ -41,11 +43,8 @@ def hangul_to_romaja(text: str) -> str:
         else:
             out.append(ch)
             prev_final = 0
-    s = "".join(out)
-    # 去掉连字符式的空白重复
-    while "  " in s:
-        s = s.replace("  ", " ")
-    return s.strip()
+    # 连字符拼接后可能出现重复空格，统一收成一个
+    return re.sub(r" {2,}", " ", "".join(out)).strip()
 
 
 def chinese_to_pinyin(text: str) -> str:
@@ -57,10 +56,7 @@ def chinese_to_pinyin(text: str) -> str:
     parts = []
     for chunk in text.split(" "):
         parts.append(" ".join(lazy_pinyin(chunk)))
-    s = " ".join(parts)
-    while "  " in s:
-        s = s.replace("  ", " ")
-    return s.strip()
+    return re.sub(r" {2,}", " ", " ".join(parts)).strip()
 
 
 def script_counts(text: str) -> dict:
@@ -104,15 +100,6 @@ def iidx_unsafe_reason(text: str) -> str:
     if c["hangul"]:
         return f"含韩文（{len(bad)} 个字形缺失，IIDX 字体没有韩文）"
     return f"含 {len(bad)} 个 IIDX 字体没有的字（例：{''.join(bad[:4])}）"
-
-
-# 常见的"只在简体里出现"的字，用来区分简体中文与日文汉字
-_SIMPLIFIED_HINTS = set(
-    "东车马长门问间闻关兴举义乐习书买卖车东亚严业丛丝两丽举义乌乐乔习乡书买"
-    "亏云亚产亩亲亿仅从仑仓仪们价众优会伞伟传伤伦伪体余佣侠侣侥侧侨侩侪侬俣"
-    "俭债倾偻偾偿傥傧储儿兑党兰关兴养兽内冈册写军农冯冲决况冻净凉减凑凛几凤"
-)
-
 
 
 def suggest_title(text: str) -> tuple[str, str]:

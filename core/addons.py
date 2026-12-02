@@ -14,13 +14,18 @@ THUMB_SIZE = (228, 130)          # 34 代 movie_thumbnail 的实际尺寸
 THUMB_SIZE_32 = (278, 186)       # 32 代 thumbnail 的实际尺寸
 
 
-def thumbnail_spec(version: int, contents: pathlib.Path | None = None) -> tuple[str, tuple[int, int]]:
-    """按代次/安装返回 (目录名, 尺寸)。规则统一放在 core.assets，避免两处不一致。"""
+def thumbnail_spec(version: int, contents: pathlib.Path | None = None):
+    """按代次/安装返回 (目录名, 尺寸)；这一代没有选曲缩略图时返回 None。
+
+    规则统一在 core.assets.thumbnail_spec（要探测目标安装里到底有哪个目录）。
+    ★ 这里以前把 None 兜底成 ("thumbnail", 278×186)：结果是同一个目标，
+      core/convert.py 走 assets 判定「v26 没有缩略图」跳过不写，
+      gui/services.py 的预览走这里却给出一张 278×186 的图 —— 用户看到封面，
+      部署后游戏里没有。缩略图在 20–26 代确实不存在（docs/STATUS.md 的实盘清单），
+      所以现在两边都按 None 处理（见 §9.3 第 2 项）。
+    """
     from .assets import thumbnail_spec as _spec
-    spec = _spec(version, contents)
-    if spec is None:                       # 27 代以前没有缩略图
-        return "thumbnail", THUMB_SIZE_32
-    return spec
+    return _spec(version, contents)
 
 
 # ------------------------------------------------------------------ XML 插入

@@ -17,21 +17,26 @@ _BOM16 = (b"\xff\xfe", b"\xfe\xff")
 
 
 def cls_score(s: str) -> int:
-    """给解码结果打分：假名/韩文/汉字加分，半角片假名与乱码减分"""
-    kana = hang = cjk = half = bad = 0
-    for ch in s:
+    """给解码结果打分：假名/韩文/汉字加分，半角片假名与乱码减分
+
+    先 Counter 再按不同字符结算（2026-11-29 AC 批）：谱面动辄上万字符，
+    逐字符的 Python 循环是 detect_encoding 的主要开销；Counter 在 C 里计数，
+    不同字符通常只有几千个。结果与逐字符版本完全一致。
+    """
+    from collections import Counter
+
+    score = 0
+    for ch, n in Counter(s).items():
         o = ord(ch)
-        if 0x3040 <= o <= 0x30FF:
-            kana += 1
-        elif 0xAC00 <= o <= 0xD7A3:
-            hang += 1
-        elif 0x4E00 <= o <= 0x9FFF:
-            cjk += 1
-        elif 0xFF61 <= o <= 0xFF9F:
-            half += 1
-        elif o == 0xFFFD or o < 0x09:
-            bad += 1
-    return 2 * (kana + hang) + cjk - 3 * half - 5 * bad
+        if 0x3040 <= o <= 0x30FF or 0xAC00 <= o <= 0xD7A3:   # 假名 / 韩文
+            score += 2 * n
+        elif 0x4E00 <= o <= 0x9FFF:                          # 汉字
+            score += n
+        elif 0xFF61 <= o <= 0xFF9F:                          # 半角片假名（错编码的信号）
+            score -= 3 * n
+        elif o == 0xFFFD or o < 0x09:                        # 替换符 / 控制字符
+            score -= 5 * n
+    return score
 
 
 def detect_encoding(raw: bytes) -> str:

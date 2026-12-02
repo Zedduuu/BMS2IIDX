@@ -38,7 +38,7 @@ HELP_PAGE = """
 <ol>
 <li>点「选择」挑一个 BMS 歌曲文件夹（也可以直接把文件夹拖进窗口），再点「读取」。</li>
 <li>左边列出这个文件夹里所有谱面。勾选要导入的几个。</li>
-<li>把勾选的谱面拖到右边对应难度槽（B / N / H / A / L）。SP 和 DP 分开。<br><span style="color:#a06000">注意：<b>B（Beginner）和 L（LEGGENDARIA）只有 27 代及以后才有</b>；目标低于 27 代时这两个槽会被灰掉，拖进去也会被拒绝。</span></li>
+<li>把勾选的谱面拖到右边对应难度槽（B / N / H / A / L）。SP 和 DP 分开。<br><span style="color:#a06000">注意：<b>B（Beginner）从 26 代起、L（LEGGENDARIA）从 27 代起才有</b>；目标代次不够时对应的槽会灰掉并写明原因，拖进去也会被拒绝。</span></li>
 <li>核对右边<b>曲名 / 曲风 / 作曲人</b>；「歌曲 ID」留空就会自动分配。</li>
 <li>看一眼<b>副标题</b>（默认取谱面的 #SUBARTIST，也就是谱师名；可以改、可以清空）。</li>
 <li>按需要勾选<b>试听 / 封面 / BGA / 坏判层</b>，选<b>放入 IIDX 文件夹</b>。</li>
@@ -54,6 +54,8 @@ HELP_PAGE = """
 <li>部署前会自动给曲库/XML 拍一份备份，然后把文件复制进游戏目录。</li>
 <li>重启游戏，在对应的 IIDX 文件夹里找这首歌。</li>
 </ol>
+<p class="tip">只做一首、不想走队列？转换页右下角的「转换并部署这一首」会一步做完转换与部署
+（部署前照样自动备份）。分 P 或多于 5 个谱面时它会提示改用队列。</p>
 
 <h3>4. 后悔了怎么办</h3>
 <ul>
@@ -85,7 +87,7 @@ HELP_PAGE = """
 <ul>
 <li><b>新增</b> <code>data_mods\\omnimix\\sound\\&lt;ID&gt;\\</code>（谱面、键音、试听）</li>
 <li><b>新增</b> <code>…\\movie\\&lt;ID&gt;.mp4</code>（32 代以后）或 <code>.wmv</code>（26 代以前）</li>
-<li><b>新增</b> <code>…\\graphic\\movie_thumbnail\\&lt;ID&gt;_thum.png</code>（32 代以后才有封面）</li>
+<li><b>新增</b> 封面：<code>…\\graphic\\thumbnail\\&lt;ID&gt;.png</code>（27–32 代）或 <code>…\\graphic\\movie_thumbnail\\&lt;ID&gt;_thum.png</code>（33 代起）；26 代没有选曲封面</li>
 <li><b>重写</b> <code>…\\info\\&lt;槽&gt;\\music_omni.bin</code>（曲库，只多一条记录）</li>
 <li><b>新增</b> 三个 <code>*.merged.xml</code>（曲名/作者/影片的增量，运行时由 layeredfs 合并）</li>
 <li><b>记录</b> <code>bms2iidx_deployed.json</code>（我们装过什么，删歌时要用）</li>
@@ -151,13 +153,14 @@ HELP_PAGE = """
     sound\\&lt;ID&gt;\\&lt;ID&gt;.2dx            ← 键音包
     sound\\&lt;ID&gt;\\&lt;ID&gt;_pre.2dx        ← 试听
     movie\\&lt;ID&gt;.mp4 / .wmv
-    graphic\\movie_thumbnail\\&lt;ID&gt;_thum.png</pre>
-<p>ID 一律 5 位补零（<code>01999</code>），文件名和文件夹名都是。</p>
+    graphic\\thumbnail\\&lt;ID&gt;.png           ← 封面（27–32 代）
+    graphic\\movie_thumbnail\\&lt;ID&gt;_thum.png  ← 封面（33 代起）</pre>
+<p>ID 一律 5 位补零（<code>01999</code>），文件名和文件夹名都是。封面目录跟目标代次走，以目标机里真实存在哪个目录为准（26 代不写）。</p>
 
 <h3>4.2 音频怎么处理</h3>
 <table>
 <tr><th>模式</th><th>做什么</th><th>用在哪</th></tr>
-<tr><td>键音模式（默认）</td><td>每个采样单独转成 ADPCM，<b>音量一比特不改</b></td><td>界面目前固定用这个</td></tr>
+<tr><td>键音模式（默认）</td><td>每个采样单独转成 ADPCM，<b>音量一比特不改</b></td><td>界面固定用这个；命令行 <code>--audio-mode</code> 可换</td></tr>
 <tr><td>单流模式</td><td>整曲混成一条流，再把整首 RMS 拉到约 -11 dBFS、软限幅 -1 dBFS</td><td>需要和官方响度对齐时</td></tr>
 <tr><td>混合模式</td><td>BGM 进流、音符保留键音</td><td>特殊谱面</td></tr>
 </table>
@@ -169,7 +172,7 @@ HELP_PAGE = """
 <li>原曲是<b>视频底</b>：直接转码，不裁切、不放大、不插值。</li>
 <li>原曲是<b>图片底 + 翻转层</b>：按时间轴合成成视频。</li>
 <li>纯黑（<code>#000000</code>）按透明处理，保证原曲的“镂空”效果不被破坏。</li>
-<li>代次不同容器不同：26 代以前是 <code>.wmv</code>（wmv2），32 代以后是 <code>.mp4</code>。</li>
+<li>代次不同容器不同：26 代及以前是 <code>.wmv</code>（wmv2），32 代起是 <code>.mp4</code>；27–31 代按目标机 <code>movie</code> 目录里哪种文件多来定（推断，未真机验证）。</li>
 <li>老代影片覆盖<b>已有的官方曲</b>是无效的（layeredfs 不覆盖本体文件），新增歌曲不受影响。</li>
 </ul>
 
@@ -188,8 +191,8 @@ HELP_PAGE = """
 <li><b>建议槽</b>：从谱面文件名猜的（<code>[ANOTHER]</code>、<code>_h</code>、<code>maniac</code> 等）。</li>
 <li><b>作者等级</b>：谱面里 <code>#PLAYLEVEL</code> 写的数字。</li>
 <li><b>推荐</b>：按物量密度算出来的 1–12 级，只作参考。</li>
-<li>老代曲库没有 L / B 槽（27 代以前 B / L 都没有），
-勾了会被丢弃并提示。</li>
+<li>槽位有代次门槛：<b>B 从 26 代起、L 从 27 代起</b>；目标代次不够时对应的槽会灰掉，
+硬拖进去也会被拒绝并提示。</li>
 <li><b>转换写进曲库的等级一定是 1–12</b>：优先用作者写的 #PLAYLEVEL（超范围会夹到 1–12），
 没写就用密度推荐值。列表里「等级」显示 <code>—</code> 只表示<b>原谱没写等级</b>，
 不影响转换结果。</li>

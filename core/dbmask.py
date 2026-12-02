@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import os
 import pathlib
 
 OMNI_KEY = b"subnimix"
@@ -45,4 +46,24 @@ def read_db(path) -> tuple[bytes, bool]:
 
 
 def write_db(path, plain: bytes, masked: bool) -> None:
-    pathlib.Path(path).write_bytes(mask(plain) if masked else plain)
+    """原子写回：先写同目录临时文件、落盘后再替换。
+
+    曲库是 5MB 的单文件、也是游戏唯一的数据源，直接 write_bytes 覆盖时断电/崩溃
+    会留下半截文件（连原版本都没了）。os.replace 在 Windows 上是原子改名；
+    目标文件被游戏占着时这里会抛 OSError，宁可报错也不写坏。
+    """
+    p = pathlib.Path(path)
+    data = mask(plain) if masked else plain
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass

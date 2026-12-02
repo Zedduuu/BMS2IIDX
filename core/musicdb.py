@@ -53,7 +53,34 @@ def origin_index(value) -> int:
     return idx
 
 TEXT_LIMITS = {"title": 0x100, "title_ascii": 0x40, "genre": 0x80,
-               "artist": 0x100, "subtitle": 0x100}
+               "artist": 0x100, "subtitle": 0x100,
+               # 0x20 的 cp932 定长字段；写库时 vendor 只按字符数截断（input[:0x20]），
+               # 32 个双字节字符会编成 64 字节 → 整条记录变长、后面的记录全部错位。
+               "bga_filename": 0x20}
+
+
+def contents_of(db_path) -> Path:
+    """从曲库路径反推 contents（游戏根下那个 contents 目录）。
+
+    曲库只有两种放法：
+      <contents>/data/info/<槽>/music_data.bin            原版模式
+      <contents>/data_mods/<mod>/info/<槽>/music_omni.bin  omni / 我们自己的 mod
+    所以从右往左找第一个 data 或 data_mods 目录，切在它前面就是 contents。
+
+    ★ 以前 core/convert.py 里是硬写 `parents[3]`：对原版模式（data/info/<槽>）刚好对，
+      对 mod 模式（data_mods/<mod>/info/<槽>）会得到 data_mods —— 于是
+      `assets.thumbnail_spec()` 找不到 graphic/movie_thumbnail，**omni 目标永远不写选曲封面**
+      （27–31 代连影片容器也判不出来，只能退回 mp4 默认值）。
+    """
+    p = Path(db_path)
+    parts = list(p.parts)
+    low = [x.lower() for x in parts]
+    # 取**最深**的那个 data / data_mods：路径本身很可能把某一级目录叫 data
+    # （D:\data\game\contents\data\info\0\... 用 index() 会切到 D:\ 去）
+    hits = [i for i, x in enumerate(low) if x in ("data_mods", "data")]
+    if hits:
+        return Path(*parts[:max(hits)])
+    return p.parent
 
 
 class MusicDBError(RuntimeError):
@@ -68,8 +95,8 @@ def _trim(text: str, field: str, ver: int = 34) -> str:
     limit = TEXT_LIMITS.get(field)
     if not limit:
         return text
-    if ver < 32:
-        limit = 0x40                        # 旧代四个字段都是 0x40 的 cp932
+    if ver < 32 and field in ("title", "title_ascii", "genre", "artist", "subtitle"):
+        limit = 0x40                        # 旧代这几个字段都是 0x40 的 cp932
         keep, used = [], 0
         for ch in text or "":
             try:
@@ -111,17 +138,16 @@ class MusicDB:
         except ValueError as e:
             raise MusicDBError(str(e)) from e
         raw = plain
+        self._tmp_plain = None
         if self.masked:
-            # mdt 只吃文件路径：混淆库先落成临时明文再解析
+            # mdt 只吃文件路径：混淆库先落成临时明文再解析；
+            # in_memory=True 已经把数据读进内存，解析完立刻删掉，别把明文留在 %TEMP%。
             import os
             import tempfile
             fd, tmp = tempfile.mkstemp(suffix=".bin")
             os.close(fd)
-            tmp_path = Path(tmp)
-            tmp_path.write_bytes(plain)
-            self._tmp_plain = tmp_path
-        else:
-            self._tmp_plain = None
+            self._tmp_plain = Path(tmp)
+            self._tmp_plain.write_bytes(plain)
         try:
             self._data = mdt.extract_file(
                 str(self._tmp_plain or self.path), None, in_memory=True)
@@ -132,6 +158,13 @@ class MusicDB:
             raise MusicDBError(
                 f"曲库版本 v{ver} 的布局我们还解析不了（只支持 v20–v34）。"
                 f"原始错误：{e}") from e
+        finally:
+            if self._tmp_plain is not None:
+                try:
+                    self._tmp_plain.unlink()
+                except OSError:
+                    pass
+                self._tmp_plain = None
         self.version = self._data["data_ver"]
         self.writable = self.version in SUPPORTED_VER
         if not self.writable and not read_only_ok:
@@ -180,17 +213,30 @@ class MusicDB:
         return best
 
     # ---------------------------------------------------------------- 写入
-    def remove_song(self, song_id: int) -> bool:
-        """删掉一条记录（重复转换同一首歌时用）。"""
+    def drop_song(self, song_id: int) -> bool:
+        """从内存的记录表里摘掉这首歌（重复转换同一首歌时用）。
+
+        ★ 只改 self.entries，不碰磁盘：下一次 save() 写出去时那条记录才会消失。
+        要立刻按字节从曲库文件里摘掉一条记录（游戏侧马上生效），用
+        core.reapply.remove_song(db_path, song_id)——两者名字不同是为了不混。
+        """
         before = len(self.entries)
         self.entries = [e for e in self.entries if e["song_id"] != song_id]
         return len(self.entries) != before
 
     def add_song(self, song_id: int, title: str, title_ascii: str, genre: str, artist: str,
                  levels: dict[int, int], bga_filename: str = "",
-                 subtitle: str = "", version: int | None = None,
+                 subtitle: str = "", game_version: int | None = None,
                  font_idx: int | None = None) -> dict:
-        """levels: {槽号: 等级}，槽号 1=SPN 0=SPH 2=SPA。"""
+        """levels: {槽号: 等级}。SP：0=SPH 1=SPN 2=SPA 3=SPB 4=SPL；
+        DP：6=DPH 7=DPN 8=DPA 9=DPB 10=DPL。
+
+        game_version 是**这首歌归到哪一代的文件夹**（记录 0x3DC，官方叫 debut version），
+        不是曲库格式版本（那是 self.version，决定记录长度与字段布局）。两个概念以前共用
+        一个形参名 version，改代码时极易写反（docs/LOGIC.md §8-L4）。
+        """
+        if not 0 <= int(song_id) <= MAX_ID:
+            raise MusicDBError(f"歌曲 ID {song_id} 超出范围 0~{MAX_ID}")
         if song_id in self.ids:
             raise MusicDBError(f"歌曲 ID {song_id} 已存在")
         entry = copy.deepcopy(self.template())
@@ -203,8 +249,10 @@ class MusicDB:
             "subtitle": _trim(subtitle, "subtitle", self.version),
             # 注意：不能写 `version or self.version`——1ST 的 version 是 0，
             # `0 or 34` 会变成 34，歌就跑到 34 代文件夹去了（2026-11-08 定位）
-            "game_version": self.version if version is None else int(version),
-            "bga_filename": bga_filename,
+            # 注意区分：这里是「文件夹归属」，不是曲库格式版本
+            "game_version": self.version if game_version is None else int(game_version),
+            # 0x20 的 cp932 定长字段，双字节字符不裁会撑破记录（见 TEXT_LIMITS 注释）
+            "bga_filename": _trim(bga_filename, "bga_filename", self.version),
             "SPB_level": 0, "SPN_level": 0, "SPH_level": 0, "SPA_level": 0, "SPL_level": 0,
             "DPB_level": 0, "DPN_level": 0, "DPH_level": 0, "DPA_level": 0, "DPL_level": 0,
             # 下面这些是从模板记录继承来的，必须显式清掉：
@@ -222,7 +270,10 @@ class MusicDB:
             "other_folder": 0,
         })
         slot_key = {1: "SPN_level", 0: "SPH_level", 2: "SPA_level",
-                    3: "SPB_level", 4: "SPL_level"}
+                    3: "SPB_level", 4: "SPL_level",
+                    # DP 侧（§8-L10）：以前只有 SP 键，DP 槽的等级会被静默丢掉
+                    7: "DPN_level", 6: "DPH_level", 8: "DPA_level",
+                    9: "DPB_level", 10: "DPL_level"}
         for slot, lv in levels.items():
             key = slot_key.get(slot)
             if key:
@@ -231,23 +282,34 @@ class MusicDB:
         return entry
 
     def save(self, out_path: Path, slot_total: int | None = None):
-        if not getattr(self, "writable", True):
-            raise MusicDBError(
-                f"曲库版本 v{self.version} 未验证，拒绝写入（只支持 {sorted(SUPPORTED_VER)}）")
         """写曲库。
 
-        slot_total：槽表大小，默认 None = 按 `data_ver*1000+1000`（正常情况）。
-        传更大的值可以让 ID 突破当前代号的 1000 个号（例如 100000 → 支持 99xxx）。
+        slot_total：槽表大小，默认 None = 沿用读进来时的槽表大小（没有再按
+        `data_ver*1000+1000`）。传更大的值可以让 ID 突破当前代号的 1000 个号
+        （例如 100000 → 支持 99xxx）。
         实现技巧：第三方 writer 只会按 `ver*1000+1000` 算表长，所以用一个"假的
         data_ver"写出去，再把头部 0x04 的版本号改回真实值——记录布局在 v32+ 是同一套，
         假版本必须 >= 32 才能保证格式正确。
+
+        ★ 记录 ID 必须 < slot_total：槽表里没有对应项时游戏看不见这首歌，
+          而记录字节还是会写进去（读端按条数读 → 表与记录不一致）。这里直接拒写。
         """
+        if not getattr(self, "writable", True):
+            raise MusicDBError(
+                f"曲库版本 v{self.version} 未验证，拒绝写入（只支持 {sorted(SUPPORTED_VER)}）")
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         natural = self.version * 1000 + 1000
         if slot_total is None:
             # ★ 默认沿用读取时的槽表大小，避免把扩大的 ID 空间悄悄写回 33000
             slot_total = getattr(self, "slot_total", None) or natural
+        too_high = [e["song_id"] for e in self.entries if e["song_id"] >= slot_total]
+        if too_high:
+            need = max(too_high) // 1000 * 1000 + 1000
+            raise MusicDBError(
+                f"有 {len(too_high)} 条记录的 ID 超出槽表大小 {slot_total}"
+                f"（例如 {sorted(too_high)[:3]}）；写出去游戏看不到它们。"
+                f"请把 slot_total 调到 {need} 或更大")
         if slot_total == natural:
             with open(out_path, "wb") as f:
                 mdt.writer(self.version, f, self.entries)
@@ -309,39 +371,48 @@ def pick_font_idx(*texts: str) -> int:
     return 0
 
 
-def allocate_song_id(db: MusicDB, top: int | None = None,
-                     block: int | None = None) -> int:
-    """从号段上限往下找第一个空位。
+def id_range(db: MusicDB, top: int | None = None,
+             block: int | None = None) -> tuple[int, int, int | None]:
+    """算出实际会用的号段区间：(下限, 上限, 被夹掉的 top)。
 
-    top=None → 用本代号段的顶（v34 就是 34999），不写死任何版本号。
-    top 可显式指定（GUI 里可改），用于跨代/实验性分配。
-    block 指定号段（千位）：放 SUBSTREAM 时官方歌都在 1xxx，所以按文件夹选号段
-    （block=1 → 1000~1999）。不传就沿用本代号段。
+    block 指「放入的文件夹」对应的千位号段（1ST/SUBSTREAM = 1、第 n 代 = n）。
+    给了 block 就**不许越出这个号段**：游戏按 ID 千位归类，记录标 1ST、ID 却是
+    34xxx 的歌会跑到 34 文件夹（2026-11-07 反馈），所以 top 超界时夹到 lo+999，
+    并把被夹掉的原始 top 作为第三项返回，让调用方警告用户（别静默改号）。
+    第三个返回值不是 None 就表示「用户的 ID 上限没被采纳」。
     """
-    if db.version < 32:
-        # 旧代：槽表是 u16，空槽/占位槽很多，直接扫真实空位，从高往低取
-        from . import dbmask, reapply
-        raw, _masked = dbmask.read_db(db.path)
-        lay, _avail, slots, _base = reapply.layout_of(raw)
-        lo, hi2 = id_block_of(db)
-        top_legacy = hi2 if top is None else int(top)
-        if block is not None:
-            lo = max(1000, int(block) * 1000)
-            top_legacy = min(top_legacy, lo + 999)
-        free = reapply.free_slots(raw, lo, min(top_legacy, slots - 1))
-        if not free:
-            raise MusicDBError(f"号段 {lo}~{top_legacy} 没有空位")
-        return max(free)
     if block is not None:
         lo = max(1000, int(block) * 1000)
         natural_hi = lo + 999
     else:
         lo, natural_hi = id_block_of(db)
     hi = natural_hi if top is None else int(top)
-    if block is not None:
-        # 指定了号段就只在这个号段里找：否则会把 1ST 分到 34xxx，
-        # 记录标 1ST、ID 却是 34xxx，游戏按 ID 千位归类 → 出现在 34 文件夹（2026-11-07 反馈）
-        hi = min(hi, lo + 999)
+    clamped: int | None = None
+    if block is not None and hi > lo + 999:
+        clamped, hi = hi, lo + 999
+    return lo, hi, clamped
+
+
+def allocate_song_id(db: MusicDB, top: int | None = None,
+                     block: int | None = None) -> int:
+    """从号段上限往下找第一个空位。
+
+    top=None → 用本代号段的顶（v34 就是 34999），不写死任何版本号。
+    top 可显式指定（GUI 里可改），用于跨代/实验性分配；给了 block 时超界会被
+    夹到号段内（见 id_range），调用方应把第三个返回值报给用户。
+    block 指定号段（千位）：放 SUBSTREAM 时官方歌都在 1xxx，所以按文件夹选号段
+    （block=1 → 1000~1999）。不传就沿用本代号段。
+    """
+    lo, hi, _clamped = id_range(db, top, block)
+    if db.version < 32:
+        # 旧代：槽表是 u16，空槽/占位槽很多，直接扫真实空位，从高往低取
+        from . import dbmask, reapply
+        raw, _masked = dbmask.read_db(db.path)
+        _lay, _avail, slots, _base = reapply.layout_of(raw)
+        free = reapply.free_slots(raw, lo, min(hi, slots - 1))
+        if not free:
+            raise MusicDBError(f"号段 {lo}~{hi} 没有空位")
+        return max(free)
     if hi < lo:
         raise MusicDBError(f"ID 上限 {hi} 低于本代号段起点 {lo}")
     if hi > MAX_ID:

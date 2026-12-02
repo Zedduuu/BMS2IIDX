@@ -9,6 +9,7 @@ from __future__ import annotations
 from . import cli_log
 
 import hashlib
+import os
 import shutil
 from pathlib import Path
 
@@ -43,8 +44,13 @@ def decode_pcm(p: Path, duration: float | None = None) -> np.ndarray:
         raise RuntimeError(f"解码失败 {p.name}: {r.stderr.decode('utf-8','replace')[:160]}")
     raw = r.stdout[: len(r.stdout) // 2 * 2]
     a = np.frombuffer(raw, dtype=np.int16).copy()
+    # 并行解码里同一个采样文件可能有多个进程同时命中（谱面里同文件被多个号引用），
+    # 直接 write_bytes 会让另一个进程读到写了一半的缓存（int16 数组被截断）。
+    # 与其他缓存一样：先写同目录 .tmp 再 os.replace，读到的要么是旧的、要么是完整的。
     try:
-        cf.write_bytes(a.tobytes())
+        tmp = cf.with_name(f"{cf.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(a.tobytes())
+        os.replace(tmp, cf)
     except OSError:
         pass
     return a
@@ -58,20 +64,27 @@ def _decode_task(args):
         return sid, None, str(e)[:160]
 
 
-def prefetch_pcm(sample_ids, resolve, workers: int | None = None) -> dict:
+def prefetch_pcm(sample_ids, resolve, workers: int | None = None,
+                 warnings: list[str] | None = None) -> dict:
     from .par import pmap
-    todo = [(sid, str(resolve(sid))) for sid in sample_ids
-            if resolve(sid) and Path(resolve(sid)).exists()]
+    todo = []
+    for sid in sample_ids:
+        src = resolve(sid)
+        if src and Path(src).exists():
+            todo.append((sid, str(src)))
     out: dict = {}
-    for sid, raw, _err in pmap(_decode_task, todo, workers):
+    for sid, raw, err in pmap(_decode_task, todo, workers):
         if raw:
             out[sid] = np.frombuffer(raw, dtype=np.int16)
+        elif warnings is not None:
+            # 混音模式下解码失败等于「这个音不见了」；不报出来用户在游戏里只会听到缺音。
+            warnings.append(f"采样 {sid} 解码失败（用静音）：{err or '未知错误'}")
     return out
 
 
 def mix_events(events, resolve, total_ms: int, gain: float = 1.0,
                target_rms: float = TARGET_RMS, peak_ceiling: float = PEAK_CEILING,
-               progress=None) -> np.ndarray:
+               progress=None, warnings: list[str] | None = None) -> np.ndarray:
     """把 [(毫秒, 采样号)] 混成一条 44.1k 单声道 int16 音轨。
 
     增益策略（实测自真实曲目）：
@@ -85,7 +98,7 @@ def mix_events(events, resolve, total_ms: int, gain: float = 1.0,
     ids = sorted({s for _, s in events})
     if progress:
         progress(f"并行解码 {len(ids)} 个采样 …")
-    cache = prefetch_pcm(ids, resolve)
+    cache = prefetch_pcm(ids, resolve, warnings=warnings)
     for ms, sid in events:
         clip = cache.get(sid)
         if clip is None or clip.size == 0:

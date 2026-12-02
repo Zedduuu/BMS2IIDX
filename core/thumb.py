@@ -66,6 +66,9 @@ def _score(img: Image.Image) -> float:
     g = np.asarray(img.convert("L"), dtype=np.float32)
     if g.size == 0:
         return 0.0
+    if g.shape[0] < 3 or g.shape[1] < 3:
+        # 拉普拉斯在 1-2 像素的图上取不到内部区域，np.var 会给 nan，排序就乱了
+        return float(g.std())
     lap = (4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1]
            - g[1:-1, :-2] - g[1:-1, 2:])
     return float(lap.var()) + 2.0 * float(g.std())

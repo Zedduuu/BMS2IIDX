@@ -13,16 +13,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 from . import bms, chart1, level, timeline
 
-# 槽位按"难度由低到高"排，用于自动填补空缺
-SLOT_ORDER = [chart1.SLOT_SPB, chart1.SLOT_SPN, chart1.SLOT_SPH,
-              chart1.SLOT_SPA, chart1.SLOT_SPL]
-KIND_TO_SLOT = {2: chart1.SLOT_SPN, 3: chart1.SLOT_SPH,
-                4: chart1.SLOT_SPA, 5: chart1.SLOT_SPL}   # 1=BEGINNER 按约定不导入
+# 槽位/难度映射表只有一份，在 core/chart1.py（§9.3 第 3 项）：
+# 下面的 chart1.SP_SLOT_ORDER 是"难度由低到高"的顺序，用于自动填补空缺。
 
 
 @dataclass
@@ -81,46 +79,50 @@ def _keys_used(ch) -> int:
     return 5
 
 
-KIND_TO_SLOT_DP = {2: 7, 3: 6, 4: 8, 5: 10}    # DP NORMAL/HYPER/ANOTHER/LEGGENDARIA
-SLOT_ORDER_DP = [9, 7, 6, 8, 10]               # DP 显示顺序：B N H A L
-
-
 def scan(folder: Path) -> Plan:
     folder = Path(folder)
     plan = Plan(folder=str(folder))
     charts = []
+    header: dict | None = None          # 第一张能解析的谱面的头部（曲名/作者/类型来源）
     for p in sorted(folder.iterdir()):
-        if not p.is_file() or p.suffix.lower() not in (".bms", ".bme", ".bml"):
+        if not p.is_file() or p.suffix.lower() not in bms.CHART_EXTS:
             continue
         info = ChartInfo(file=p.name)
         try:
             ch = bms.parse(p)
         except Exception as e:
-            info.rejected = f"解析失败: {type(e).__name__}"
-            plan.charts.append(info)
+            msg = str(e).strip()
+            info.rejected = f"解析失败: {type(e).__name__}" + (f": {msg[:60]}" if msg else "")
+            charts.append(info)
             continue
+        if header is None:
+            header = ch.header
         info.dp = bool(ch.is_dp)
-        if ch.is_dp:
-            info.rejected = "DP 谱面（暂不支持）"
-            plan.charts.append(info)
-            continue
         if ch.rejected:
             info.rejected = "；".join(sorted(set(ch.rejected)))
         try:
             tc = timeline.build(ch)
         except Exception as e:
             info.rejected = f"时间轴构建失败: {type(e).__name__}"
-            plan.charts.append(info)
+            charts.append(info)
             continue
         if not tc.notes:
-            info.rejected = "没有可转换音符"
-            plan.charts.append(info)
+            # 别把解析期已经发现的原因盖掉（例如"通道 11 含非法字符"）
+            info.rejected = "没有可转换音符" + (f"；{info.rejected}" if info.rejected else "")
+            charts.append(info)
             continue
 
         notes = len(tc.notes)
         sec = max(0.1, tc.total_ms / 1000.0)
         ticks = [n.tick for n in tc.notes]
-        rec, cont, dens = level.recommend(notes, sec, ticks)
+        if info.dp:
+            # DP 按较忙的一侧估级（§8-L10）：总数是单侧的两倍，会凭空多 3-4 级
+            sides: dict[int, list[int]] = {}
+            for n in tc.notes:
+                sides.setdefault(getattr(n, "side", 0), []).append(n.tick)
+            rec, cont, dens = level.recommend_busiest(sides, sec)
+        else:
+            rec, cont, dens = level.recommend(notes, sec, ticks)
         info.kind = _kind(ch)
         info.author_level = _author_level(ch)
         info.notes = notes
@@ -133,12 +135,16 @@ def scan(folder: Path) -> Plan:
         info.total_ms = tc.total_ms
         info.density = dens
         info.suggest_level, info.suggest_cont = rec, cont
-        info.warning = list(tc.warnings)
+        # 解析期警告（坏 #BPMxx 定义、落单长按）与时间轴警告一起交给界面
+        info.warning = list(getattr(ch, "warnings", [])) + list(tc.warnings)
         charts.append(info)
     plan.charts = charts
-    plan.title = _header_of(folder, "TITLE")
-    plan.artist = _header_of(folder, "ARTIST")
-    plan.genre = _header_of(folder, "GENRE")
+    # 以前用 _header_of 为每个字段再解析一遍文件（同一张谱面最多解析 4 次），
+    # 这里直接用扫描时第一张解析成功的头部
+    hdr = header or {}
+    plan.title = (hdr.get("TITLE") or "").strip()
+    plan.artist = (hdr.get("ARTIST") or "").strip()
+    plan.genre = (hdr.get("GENRE") or "").strip()
     auto_layout(plan)
     return plan
 
@@ -147,7 +153,6 @@ def _kind(ch) -> int | None:
     raw = (ch.header.get("DIFFICULTY") or "").strip()
     if raw.isdigit() and 1 <= int(raw) <= 5:
         return int(raw)
-    import re
     for rx, kind in ((r"(leg|leggendaria|spl)", 5),
                      (r"(another|_a$|\[a\]|extreme|insane|maniac|black|hardest)", 4),
                      (r"(hyper|_h$|\[h\]|hard|ex)", 3),
@@ -159,19 +164,8 @@ def _kind(ch) -> int | None:
 
 
 def _author_level(ch) -> int:
-    import re
     m = re.search(r"\d+", ch.header.get("PLAYLEVEL") or "")
     return int(m.group()) if m else 0
-
-
-def _header_of(folder: Path, key: str) -> str:
-    for p in sorted(folder.iterdir()):
-        if p.is_file() and p.suffix.lower() in (".bms", ".bme", ".bml"):
-            try:
-                return (bms.parse(p).header.get(key) or "").strip()
-            except Exception:
-                continue
-    return ""
 
 
 def auto_layout(plan: Plan):
@@ -198,8 +192,8 @@ def auto_layout(plan: Plan):
         slots: dict[int, ChartInfo] = {}
         if len(usable) <= 5:
             slots.update(suggest)
-            leftover = [c for c in usable
-                        if id(c) not in {id(x) for x in slots.values()}]
+            taken = {id(x) for x in slots.values()}
+            leftover = [c for c in usable if id(c) not in taken]
             leftover.sort(key=lambda c: c.suggest_cont)
             empty = [s for s in order if s not in slots]
             for c, s in zip(leftover, empty):
@@ -209,8 +203,8 @@ def auto_layout(plan: Plan):
 
     sp_group = [c for c in plan.charts if not c.dp]
     dp_group = [c for c in plan.charts if c.dp]
-    sp_usable, sp_slots = layout(sp_group, KIND_TO_SLOT, SLOT_ORDER)
-    dp_usable, dp_slots = layout(dp_group, KIND_TO_SLOT_DP, SLOT_ORDER_DP)
+    sp_usable, sp_slots = layout(sp_group, chart1.KIND_TO_SLOT, chart1.SP_SLOT_ORDER)
+    dp_usable, dp_slots = layout(dp_group, chart1.KIND_TO_SLOT_DP, chart1.DP_SLOT_ORDER)
 
     all_slots = {**sp_slots, **dp_slots}
     usable_n = len(sp_usable) + len(dp_usable)
@@ -218,7 +212,7 @@ def auto_layout(plan: Plan):
     plan.overflow = max(0, biggest - 5)
     plan.needs_manual = biggest > 5
     plan.slots = {chart1.SLOT_NAMES.get(s, str(s)): (all_slots[s].file if s in all_slots else "")
-                  for s in list(SLOT_ORDER) + list(SLOT_ORDER_DP)}
+                  for s in list(chart1.SP_SLOT_ORDER) + list(chart1.DP_SLOT_ORDER)}
     return plan
 
 
@@ -241,7 +235,7 @@ def render_table(plan: Plan) -> str:
                      f"{c.suggest_level:>4} {c.auto_slot or '（未分配）':>12}")
     lines.append("")
     lines.append("难度槽：")
-    for s in SLOT_ORDER:
+    for s in chart1.SP_SLOT_ORDER:
         name = chart1.SLOT_NAMES.get(s, str(s))
         lines.append(f"   {name:12s} ← {plan.slots.get(name) or '（空）'}")
     if plan.needs_manual:

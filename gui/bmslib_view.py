@@ -19,9 +19,16 @@ from PySide6.QtWidgets import (
 )
 
 from core.bmslib import DIFF_NAMES, LibraryIndex
+from gui.widgets import NumItem
 
 COLS = ["曲名", "艺术家", "流派", "文件夹", "谱面数", "时长", "本机成绩"]
 COL_KEYS = ["title", "artist", "genre", "folder", "charts", "length", "score"]
+
+# 首次启动（还没记住根目录）时试一次的便利默认值。**不是产品假设**：
+# 以前这里直接把 "C:/BMS" 写在流程里，别人的机器上要么留空、要么指向不存在的目录且
+# 界面上什么都看不出来（§8-L38）。现在只在它真的存在时用，并在状态栏说明，
+# 用户换过一次之后就只认设置里记住的那个。
+DEFAULT_BMS_ROOT = "C:/BMS"
 
 
 class ChartModel(QAbstractTableModel):
@@ -32,11 +39,17 @@ class ChartModel(QAbstractTableModel):
         self.idx: LibraryIndex | None = None
         self.root: str = ""
         self.filters: dict = {}
+        self.order = "title"          # 表头点哪列就按哪列排（G10）
+        self.desc = False
         self.total = 0
         self._cache: dict[int, list] = {}
         self.score_fn = None            # 由主窗口注入：路径 → 成绩文本
         self.score_ready = False        # 有没有配置成绩库（没配就显示 “—”）
         self._score_cache: dict[str, str] = {}
+
+    def _live(self) -> bool:
+        """索引还在用吗（页面关闭后 Qt 仍可能来要数据）"""
+        return bool(self.idx) and not getattr(self.idx, "closed", False)
 
     def set_score_fn(self, fn):
         self.score_fn = fn
@@ -55,12 +68,26 @@ class ChartModel(QAbstractTableModel):
         self.filters = {k: v for k, v in kw.items() if v not in (None, "", "全部")}
         self.reload()
 
+    def set_sort(self, key: str, desc: bool = False):
+        """换排序键并重新读第一页（堆叠的页缓存也一起清）"""
+        self.order, self.desc = key, bool(desc)
+        self.reload()
+
+    def sort(self, column: int, order=Qt.AscendingOrder):
+        """Qt 的表头排序入口：列 6「本机成绩」要读所有成绩，索引里没有，不排"""
+        key = COL_KEYS[column] if 0 <= column < len(COL_KEYS) else None
+        if not key or key == "score":
+            return
+        self.set_sort(key, order == Qt.DescendingOrder)
+
     def reload(self):
         self.beginResetModel()
         self._cache.clear()
         self.total = 0
-        if self.idx and self.root and not getattr(self.idx, "closed", False):
-            _rows, total = self.idx.query_songs(self.root, limit=1, offset=0, **self.filters)
+        if self.root and self._live():
+            _rows, total = self.idx.query_songs(self.root, limit=1, offset=0,
+                                                order=self.order, desc=self.desc,
+                                                **self.filters)
             self.total = total
         self.endResetModel()
 
@@ -79,10 +106,12 @@ class ChartModel(QAbstractTableModel):
     def _page(self, page: int) -> list:
         rows = self._cache.get(page)
         if rows is None:
-            if not self.idx:
+            if not self._live():
                 return []
             rows, _ = self.idx.query_songs(self.root, limit=self.PAGE,
-                                           offset=page * self.PAGE, **self.filters)
+                                           offset=page * self.PAGE,
+                                           order=self.order, desc=self.desc,
+                                           **self.filters)
             self._cache[page] = rows
         return rows
 
@@ -220,6 +249,41 @@ class StatsWorker(QThread):
             self.failed.emit(f"{type(e).__name__}: {e}\n{tail}")
 
 
+def _set_aside_index(db_path: pathlib.Path) -> tuple[str, list[str]]:
+    """把读不出来的索引挪到旁边（连 -wal / -shm 一起），返回 (提示用名字, 删不掉的文件)。
+
+    WAL 模式下只挪主文件不够：新建的同名库会捡到别人的 WAL。挪不动（另一实例占着
+    句柄、权限不足）就直接删 —— 索引只是缓存、随时能重建，留着它每次启动都失败。
+    """
+    import time as _t
+    ts = _t.strftime("%Y%m%d-%H%M%S")
+    bad = db_path.with_suffix(f".bad-{ts}.sqlite")
+    n = 1
+    while bad.exists():                    # 同一秒内重建两次时别覆盖上一次的坏索引
+        bad = db_path.with_suffix(f".bad-{ts}-{n}.sqlite")
+        n += 1
+    stuck: list[str] = []
+    for suf in ("", "-wal", "-shm"):
+        src = db_path.with_name(db_path.name + suf)
+        if not src.exists():
+            continue
+        try:
+            src.replace(bad.with_name(bad.name + suf))
+        except OSError:
+            stuck.append(src.name)
+    if not stuck:
+        return bad.name, []
+    for name in stuck:
+        try:
+            db_path.with_name(name).unlink()
+        except OSError:
+            pass
+    left = [name for name in stuck if db_path.with_name(name).exists()]
+    if left:
+        return "", left
+    return "（无法改名，已删除）", []
+
+
 class BmsLibraryPage(QWidget):
     requestLoad = Signal(str)          # 让主窗口在「转换」页打开这个文件夹
     scoreRootChanged = Signal(str)     # 成绩库换了（主窗口同步到转换页/设置页）
@@ -233,6 +297,8 @@ class BmsLibraryPage(QWidget):
         self.worker: ScanWorker | None = None
         self.stats_worker = None          # 统计 NPS 用（和扫描线程分开，别互相覆盖）
         self._closed = False
+        # 索引里没存 subartist 的老条目要现读文件头：记住结果，别每次选中都再读一遍
+        self._sub_cache: dict[str, str] = {}
 
         lay = QVBoxLayout(self)
 
@@ -328,6 +394,12 @@ class BmsLibraryPage(QWidget):
             hdr.resizeSection(i, w)
             hdr.setSectionResizeMode(i, QHeaderView.Interactive)
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)      # 曲名占满剩余
+        # 表头点一下就按该列排（G10）；第三行的 setSortingEnabled(False) 不改，
+        # 因为我们自己处理点击（列 6 不能排，不能让指示器瞎跳）
+        self._sort_col, self._sort_desc = 0, False
+        hdr.setSortIndicatorShown(True)
+        hdr.setSortIndicator(0, Qt.AscendingOrder)
+        hdr.sectionClicked.connect(self.on_header_clicked)
         split.addWidget(self.table)
 
         prev = QGroupBox("选中项")
@@ -375,6 +447,10 @@ class BmsLibraryPage(QWidget):
         for _i, _w in enumerate((176, 58, 42, 132, 66, 66, 40)):
             _h.resizeSection(_i, _w)
             _h.setSectionResizeMode(_i, QHeaderView.Interactive)
+        # 默认按难度排（与索引里 chart_list 的 difficulty,name 一致）；
+        # 点表头可换其它列（G10）
+        _h.setSortIndicatorShown(True)
+        _h.setSortIndicator(1, Qt.AscendingOrder)
         pv.addWidget(self.tblCharts, 1)
 
         rowb = QHBoxLayout()
@@ -404,20 +480,26 @@ class BmsLibraryPage(QWidget):
             cb.currentIndexChanged.connect(self.apply_filters)
         self.table.selectionModel().selectionChanged.connect(self.on_select)
         self.table.doubleClicked.connect(lambda *_: self.use_in_convert())
-        self.edSearch.returnPressed.connect(self.use_in_convert)
+        # 搜索框回车 = 立刻筛（以前接到 use_in_convert，打字回车会把界面跳到转换页）
+        self.edSearch.returnPressed.connect(self.apply_filters)
         self.edRoot.editingFinished.connect(self.on_root_changed)
 
-        # 首次：如果根目录有索引，直接加载
+        # 首次：有记住的根目录就用；没有才试一次便利默认值，并在状态栏说明（L38）
+        hint = ""
         root = self.edRoot.text().strip()
-        if not root and pathlib.Path("C:/BMS").is_dir():
-            self.edRoot.setText("C:/BMS")
-            root = "C:/BMS"
+        if not root and pathlib.Path(DEFAULT_BMS_ROOT).is_dir():
+            self.edRoot.setText(DEFAULT_BMS_ROOT)
+            root = DEFAULT_BMS_ROOT
+            hint = (f"还没有记住 BMS 根目录，先按 {DEFAULT_BMS_ROOT} 打开；"
+                    f"不对就点「浏览…」换，之后会记住你选的那个。")
         if root and pathlib.Path(root).is_dir():
             self.model.set_source(self.idx, root)
             self.reload_facets()
             self.update_stat()
             self._refresh_stats_columns()
-            self._refresh_stats_columns()
+            # 提示要在 update_stat() 之后补，否则会被索引统计文案覆盖掉
+            if hint:
+                self.lblStat.setText(f"{self.lblStat.text()}　·　{hint}")
 
     # ------------------------------------------------------------------ 动作
     def _alive(self) -> bool:
@@ -427,8 +509,10 @@ class BmsLibraryPage(QWidget):
         self.set_score_root(self.edScore.text().strip())
 
     def pick_score_root(self):
+        # 同 pick_root：没填过就从主目录起，别落到 C:\（L38）
         d = QFileDialog.getExistingDirectory(self, "选择 beatoraja 根目录",
-                                             self.edScore.text() or "C:\\")
+                                             self.edScore.text().strip()
+                                             or str(pathlib.Path.home()))
         if d:
             self.edScore.setText(d)
             self.set_score_root(d)
@@ -483,6 +567,11 @@ class BmsLibraryPage(QWidget):
         except RuntimeError:                                   # 线程对象已被回收
             self.stats_worker = None
         folder = row[0]
+        try:                           # 记住选中行：统计完按行号重选，比全表重扫准也快
+            _sel = self.table.selectionModel().selectedRows()
+            self._stats_row = _sel[0].row() if _sel else None
+        except Exception:                                      # noqa: BLE001
+            self._stats_row = None
         try:
             paths = self.idx.chart_paths(root, folder)
             missing = self.idx.stats_missing(paths)
@@ -559,13 +648,13 @@ class BmsLibraryPage(QWidget):
         self.model.clear_scores()
         self.model.reload()
         self._refresh_stats_columns()
+        folder = getattr(self, "_stats_song", "") or ""
         try:
-            if hasattr(self, "_stats_song") and self._stats_song:
-                self._reselect_folder(self._stats_song)
+            if folder:
+                self._reselect_after_stats(folder)
         except Exception as e:                                 # noqa: BLE001
             self.lblStat.setText(f"重选行失败（不影响统计结果）：{e}")
         # 用一条新连接读一次再填：主连接可能还停在旧快照上
-        folder = getattr(self, "_stats_song", "") or ""
         if folder:
             try:
                 tmp = LibraryIndex(self.db_path)
@@ -591,22 +680,25 @@ class BmsLibraryPage(QWidget):
         try:
             return LibraryIndex(self.db_path)
         except Exception as e:                                 # noqa: BLE001
-            import time as _t
-            bad = self.db_path.with_suffix(f".bad-{_t.strftime('%Y%m%d-%H%M%S')}.sqlite")
-            try:
-                self.db_path.replace(bad)
-            except OSError:
-                pass
+            bad_name, left = _set_aside_index(self.db_path)
+            if left:
+                raise RuntimeError(
+                    f"索引文件损坏，而且改不掉也删不掉：{', '.join(left)}\n"
+                    f"可能另一个 BMS2IIDX 窗口正开着它。请关掉其它窗口，"
+                    f"或手动删除 {self.db_path.parent} 下的这些文件后重开。"
+                    f"\n\n原始错误：{e}") from e
             QMessageBox.warning(
                 None, "索引文件损坏，已重建",
                 f"读取 BMS 索引时出错：{e}\n\n"
-                f"坏的索引已改名保存：{bad.name}\n"
+                f"坏的索引：{bad_name}\n"
                 "程序会新建一个空索引，请点「完整重建」（只需一次）。")
             return LibraryIndex(self.db_path)
 
     def pick_root(self):
+        # 起点优先用当前填的目录，其次用户主目录——不要硬编码 C:\（L38）
         d = QFileDialog.getExistingDirectory(self, "选择 BMS 谱面库根目录",
-                                             self.edRoot.text() or "C:\\")
+                                             self.edRoot.text().strip()
+                                             or str(pathlib.Path.home()))
         if d:
             self.edRoot.setText(d)
             self.on_root_changed()
@@ -647,6 +739,8 @@ class BmsLibraryPage(QWidget):
         self.worker.start()
 
     def on_scanned(self, stat: dict):
+        if not self._alive():          # 扫描期间窗口已关
+            return
         self.btnRefresh.setEnabled(True)
         self.btnFull.setEnabled(True)
         self.pbar.setVisible(False)
@@ -654,9 +748,12 @@ class BmsLibraryPage(QWidget):
         self.settings.setValue("bms_root", stat["root"])
         self.model.set_source(self.idx, stat["root"])
         self.reload_facets()
+        self._refresh_stats_columns()   # 完整重建会清掉统计列，没统计过就把「时长」藏起来
         self.update_stat(stat)
 
     def on_scan_failed(self, msg: str):
+        if not self._alive():
+            return
         self.btnRefresh.setEnabled(True)
         self.btnFull.setEnabled(True)
         self.pbar.setVisible(False)
@@ -713,6 +810,25 @@ class BmsLibraryPage(QWidget):
         )
         self.update_stat()
 
+    def on_header_clicked(self, col: int):
+        """点表头：同一列再点一次反序；列 6 只提示不排"""
+        if not self._alive():
+            return
+        key = COL_KEYS[col] if 0 <= col < len(COL_KEYS) else None
+        if not key or key == "score":
+            self.lblStat.setText(
+                "「本机成绩」这列要先读完所有成绩才能排，暂不支持；"
+                "点其它表头可以排。")
+            return
+        if col == self._sort_col:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col, self._sort_desc = col, False
+        self.table.horizontalHeader().setSortIndicator(
+            col, Qt.DescendingOrder if self._sort_desc else Qt.AscendingOrder)
+        self.model.set_sort(key, self._sort_desc)
+        self.update_stat()
+
     # ------------------------------------------------------------------ 选中
     def current_row(self) -> tuple | None:
         rows = self.table.selectionModel().selectedRows()
@@ -729,35 +845,61 @@ class BmsLibraryPage(QWidget):
                 self.table.scrollTo(self.model.index(r, 0))
                 return
 
+    def _reselect_after_stats(self, folder: str):
+        """统计完把同一首歌重新选上：优先按行号（统计不改变排序），对不上再全表找"""
+        row_no = getattr(self, "_stats_row", None)
+        if isinstance(row_no, int) and 0 <= row_no < self.model.total:
+            hit = self.model.row(row_no)
+            if hit and hit[0] == folder:
+                self.table.selectRow(row_no)
+                self.table.scrollTo(self.model.index(row_no, 0))
+                return
+        self._reselect_folder(folder)
+
     def _fill_charts(self, charts: list, folder: str):
         """把某首歌的谱面填进预览表格（on_select 与统计完成后共用）"""
+        # 排序期间先关掉：一行一行填的时候 Qt 会边填边排，数据错位（G10）
+        self.tblCharts.setSortingEnabled(False)
         self.tblCharts.setRowCount(len(charts))
         for r, ch in enumerate(charts):
             name, level, diff, ckeys, cdp, length, mean, peak, rec, subartist = ch
             if not subartist:
-                # 索引里没有就现读文件头（只是一首歌的几个文件，很快）
-                try:
-                    from core.bmslib import parse_head as _ph
-                    q = pathlib.Path(self.model.root) / folder / name
-                    subartist = (_ph(q) or {}).get("subartist", "") or ""
-                except Exception:                              # noqa: BLE001
-                    subartist = ""
+                # 索引里没有就现读文件头（只是一首歌的几个文件，很快），读完记下来：
+                # 上下键换歌时同一首会被反复选中，别每次都去读盘
+                key = f"{self.model.root}/{folder}/{name}"
+                if key in self._sub_cache:
+                    subartist = self._sub_cache[key]
+                else:
+                    try:
+                        from core.bmslib import parse_head as _ph
+                        subartist = (_ph(pathlib.Path(key)) or {}).get("subartist", "") or ""
+                    except Exception:                          # noqa: BLE001
+                        subartist = ""
+                    self._sub_cache[key] = subartist
+            # (文本, 排序值)：数字列用 NumItem，否则 "12" 会排在 "7" 前面（G10）
+            lv_ok = isinstance(level, int) and 0 < level <= 12
             cells = [
-                name,
-                DIFF_NAMES.get(diff, "—") if diff else "—",
-                str(level) if isinstance(level, int) and 0 < level <= 12 else "—",
-                subartist or "—",
-                (f"{mean:.2f}" if mean is not None else "—"),
-                (f"{peak:.2f}" if peak is not None else "—"),
-                (str(rec) if rec else "—"),
+                (name, None),
+                (DIFF_NAMES.get(diff, "—") if diff else "—", diff or 99),
+                (str(level) if lv_ok else "—", level if lv_ok else 99),
+                (subartist or "—", None),
+                (f"{mean:.2f}" if mean is not None else "—",
+                 mean if mean is not None else -1),
+                (f"{peak:.2f}" if peak is not None else "—",
+                 peak if peak is not None else -1),
+                (str(rec) if rec else "—", rec or 0),
             ]
-            for c, v in enumerate(cells):
-                item = QTableWidgetItem(str(v))
+            for c, (v, sortval) in enumerate(cells):
+                item = NumItem() if sortval is not None else QTableWidgetItem()
+                item.setData(Qt.DisplayRole, str(v))
+                if sortval is not None:
+                    item.setData(Qt.UserRole, sortval)
                 if c in (1, 2, 4, 5, 6):
                     item.setTextAlignment(Qt.AlignCenter)
                 if c == 3 and not subartist:
                     item.setToolTip("这个谱面没有写 #SUBARTIST")
                 self.tblCharts.setItem(r, c, item)
+        self.tblCharts.setSortingEnabled(True)
 
 
     def on_select(self, *_a):
@@ -840,16 +982,30 @@ class BmsLibraryPage(QWidget):
         except OSError:
             pass
 
-    def closeEvent(self, e):
+    def shutdown(self):
+        """停扫描/统计线程并关掉索引连接（幂等）。
+
+        这个页是 QTabWidget 的子控件，**QWidget.closeEvent 不会因为它被销毁而触发**
+        （closeEvent 只对顶层窗口生效），所以主窗口 closeEvent 会显式调这里；
+        不调的话退出时可能有线程还在扫描索引，Qt 会报
+        「QThread: Destroyed while thread is still running」。
+        """
+        if getattr(self, "_closed", False):
+            return
         self._closed = True
-        if self.worker and self.worker.isRunning():
-            self.worker.stop()
-            self.worker.wait(3000)
+        for attr in ("worker", "stats_worker"):
+            w = getattr(self, attr, None)
+            try:
+                if w is not None and w.isRunning():
+                    w.stop()
+                    w.wait(3000)
+            except RuntimeError:           # 线程对象已被回收
+                pass
         try:
-            if self.stats_worker is not None and self.stats_worker.isRunning():
-                self.stats_worker.stop()
-                self.stats_worker.wait(3000)
-        except RuntimeError:
+            self.idx.close()
+        except Exception:                                      # noqa: BLE001
             pass
-        self.idx.close()
+
+    def closeEvent(self, e):
+        self.shutdown()
         super().closeEvent(e)

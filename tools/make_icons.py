@@ -9,12 +9,12 @@
     BMS2IIDX.ico                 多尺寸图标（给 exe / 窗口用）
     BMS2IIDX-simple-<size>.png   小尺寸简化版（≤32px 用，孔少更清楚）
 
-说明：小尺寸下 8 个孔会糊成一团，所以 ≤32 用简化版（1 大孔 + 3 小孔）。
+说明：小尺寸下 8 个孔会糊成一团，所以 ≤24 用简化版（1 大孔 + 3 小孔）；
+      24 的简化版只给 ICO 用（PNG 里仍保留完整版，文档/README 引用的是完整版）。
 """
 from __future__ import annotations
 
 import pathlib
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ICON_DIR = ROOT / "assets" / "icon"
@@ -22,7 +22,7 @@ SVG = ICON_DIR / "lotus.svg"
 SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
 ILLUS = ICON_DIR / "lotus-illustration.png"   # 手绘藕片（用户提供），优先用它
 ART_MIN = 32                                   # 32px 以下用简化矢量，否则糊成一团
-SMALL = (16,)
+SMALL = (16, 24)                               # 这两个尺寸生成 *-simple-*.png 并进 ICO
 
 # 简化版：小尺寸用，1 大孔 + 3 小孔
 SIMPLE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
@@ -122,8 +122,7 @@ def main() -> int:
         made.append(f"BMS2IIDX-simple-{size}.png")
 
     # 多尺寸 ico：直接把各尺寸 PNG 塞进 ICO 容器（16 用简化版，其余用完整版）
-    ico_entries = [(16, icon_dir / "BMS2IIDX-simple-16.png")]
-    ico_entries += [(24, icon_dir / "BMS2IIDX-simple-24.png")]
+    ico_entries = [(s, icon_dir / f"BMS2IIDX-simple-{s}.png") for s in SMALL]
     ico_entries += [(s, icon_dir / f"BMS2IIDX-{s}.png")
                     for s in (32, 48, 64, 128, 256)]
     ico = icon_dir / "BMS2IIDX.ico"

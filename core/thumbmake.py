@@ -27,7 +27,8 @@ def _official_style(src: pathlib.Path, dst: pathlib.Path,
     """34 代选曲图的官方样子：整幅铺满 + 上下 1px 黑边 + 最底行透明"""
     w, h = size
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    art = _cover(Image.open(src).convert("RGB"), w, h).convert("RGBA")
+    with Image.open(src) as im:                    # ★ 不用 with 会在 Windows 上占着源文件
+        art = _cover(im.convert("RGB"), w, h).convert("RGBA")
     canvas.paste(art, (0, 0))
     black = Image.new("RGBA", (w, 1), (0, 0, 0, 255))
     canvas.paste(black, (0, 0))                    # 顶部黑边
@@ -49,7 +50,8 @@ def make(src: pathlib.Path, dst: pathlib.Path,
         return _official_style(src, dst, size)
 
     if template and pathlib.Path(template).exists():
-        tpl = Image.open(template).convert("RGBA")
+        with Image.open(template) as im:            # ★ 模板与源图都要显式关闭
+            tpl = im.convert("RGBA")
         alpha = tpl.getchannel("A")
         inner = alpha.point(lambda v: 255 if v > 128 else 0)
         inner = inner.filter(ImageFilter.MinFilter(FRAME_PX * 2 + 1))
@@ -58,7 +60,8 @@ def make(src: pathlib.Path, dst: pathlib.Path,
             raise RuntimeError("模板内部区域计算失败")
         box_w, box_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
 
-        pic = Image.open(src).convert("RGB")
+        with Image.open(src) as im:
+            pic = im.convert("RGB")
         k = max(box_w / pic.width, box_h / pic.height)        # 等比铺满，居中裁切
         pic = pic.resize((max(1, round(pic.width * k)), max(1, round(pic.height * k))),
                          Image.LANCZOS)
@@ -72,7 +75,8 @@ def make(src: pathlib.Path, dst: pathlib.Path,
         canvas.save(dst, "PNG")
         return dst
 
-    pic = Image.open(src).convert("RGB")
+    with Image.open(src) as im:
+        pic = im.convert("RGB")
     if size:
         k = max(size[0] / pic.width, size[1] / pic.height)
         pic = pic.resize((max(1, round(pic.width * k)), max(1, round(pic.height * k))),

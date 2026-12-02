@@ -12,7 +12,7 @@ import pathlib
 import shutil
 import struct
 
-from . import dbmask
+from . import dbmask, reapply
 import tempfile
 
 import numpy as np
@@ -143,16 +143,19 @@ def set_layer_flags(db_path: pathlib.Path, song_id: int, layer: int = 2,
     """在曲库里打开该曲的 NGPF 图层开关（0x6B0 / 0x6B4）"""
     _plain, _masked = dbmask.read_db(db_path)
     raw = bytearray(_plain)
-    ver, avail, unk, slots = struct.unpack_from("<IHHI", raw, 4)
-    if ver < 32:
+    # 记录长度/ID 偏移一律问 reapply 的布局表：写死 2040 和 0x67C 会在改布局时静默毁库
+    try:
+        lay, avail, _slots, base = reapply.layout_of(raw)
+    except reapply.PatchError:
+        return False
+    if lay.ver < 32:
         # AFP 字段（0x6B0/0x6B4）是 32 代才有的布局，旧代按这个偏移写会毁库
         return False
-    base = 16 + slots * 4
     for i in range(avail):
-        off = base + i * 2040
-        if off + 2040 > len(raw):
+        off = base + i * lay.rec
+        if off + lay.rec > len(raw):
             return False
-        if struct.unpack_from("<I", raw, off + 0x67C)[0] != song_id:
+        if struct.unpack_from("<I", raw, off + lay.song_id_off)[0] != song_id:
             continue
         struct.pack_into("<H", raw, off + 0x6B0, layer)
         code = afp.encode("ascii")[:3].ljust(3, b"\x00")

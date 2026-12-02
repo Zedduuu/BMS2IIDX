@@ -75,7 +75,14 @@ def run(cmd, **kw):
         kw["encoding"] = "utf-8"
         kw["errors"] = "replace"
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, **_quiet(kw))
+    try:
+        proc = subprocess.run(cmd, **_quiet(kw))
+    except BaseException as exc:                    # noqa: BLE001
+        # 进程根本没起来（缺 ffmpeg、权限、超时）时也要留一条，否则日志里
+        # 只会凭空少一条命令，看不出是失败在哪一步
+        _add(cmd, None, f"（进程未能运行 {type(exc).__name__}: {exc}）",
+             time.perf_counter() - t0)
+        raise
     dur = time.perf_counter() - t0
     out = b""
     for attr in ("stdout", "stderr"):

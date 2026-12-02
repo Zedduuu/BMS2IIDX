@@ -5,7 +5,7 @@
 | 版本 | 歌曲影片 | 选曲缩略图 |
 |---|---|---|
 | 20–26 | `.wmv`（wmv3/VC-1，640×480 或 1024×768，30fps） | **没有缩略图** |
-| 27–31 | 未知（推断 mp4 或 wmv，按目标机现有文件自动判断） | 未知（有 `graphic/thumbnail` 才写） |
+| 27–31 | `.mp4`（按 27 起同一套容器；27–31 无真机条件，未确认） | 未知（有 `graphic/thumbnail` 才写） |
 | 32–34 | `.mp4`（h264） | `graphic/movie_thumbnail` 228×130（32 起） |
 
 ffmpeg 没有 VC-1 编码器，所以旧代只能输出 **wmv2（WMV8）**；能不能被引擎接受需真机验证。
@@ -30,25 +30,20 @@ NVENC_ARGS = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
 THUMB_NEW = ("movie_thumbnail", (228, 130))     # 32+
 THUMB_OLD = ("thumbnail", (278, 186))           # 27–31（若目标机有）
 
-# 影片容器分界：26 及以前是 wmv，32 起是 mp4
+# 影片容器分界：26 及以前是 wmv（25/26 实测都是 wmv，26 的 omni 包里 957 个影片零 mp4），
+# 27 起按同一套 mp4 处理（27–31 无真机条件，先按 27–34 一致假定，用户 2026-12-02 定）
 WMV_MAX = 26
-MP4_MIN = 32
 
 
 def video_format(ver: int, contents: pathlib.Path | None = None) -> str:
-    """返回 "mp4" 或 "wmv"。27–31 用目标机现有影片判断。"""
-    if ver <= WMV_MAX:
-        return "wmv"
-    if ver >= MP4_MIN:
-        return "mp4"
-    if contents:
-        movie = pathlib.Path(contents) / "data" / "movie"
-        if movie.is_dir():
-            mp4 = sum(1 for _ in movie.glob("*.mp4"))
-            wmv = sum(1 for _ in movie.glob("*.wmv"))
-            if mp4 or wmv:
-                return "mp4" if mp4 >= wmv else "wmv"
-    return "mp4"
+    """返回 "mp4" 或 "wmv"（只按代次，不看目标机现有文件）。
+
+    ★ 不能数 movie/ 里 mp4 与 wmv 谁多：34 的本体 movie 里带着大量旧代影片，
+      数出来会把中间代判成 wmv（用户 2026-12-02 指出的误判）。26 代就按 25 代
+      的实测（wmv）处理，27 起按同一套 mp4 处理。
+      contents 参数只为兼容旧调用点保留。
+    """
+    return "wmv" if ver <= WMV_MAX else "mp4"
 
 
 _HAS_NVENC: bool | None = None
@@ -95,10 +90,15 @@ def thumbnail_spec(ver: int, contents: pathlib.Path | None = None):
     if ver <= 26:
         return None
     if contents:
-        g = pathlib.Path(contents) / "data" / "graphic"
-        if (g / "movie_thumbnail").is_dir():
+        # 先看本体 data/graphic，再看 data_mods/*/graphic：
+        # omni 包有时把 graphic 整个放进 mod 目录，本体 data/ 下反而没有。
+        bases = [pathlib.Path(contents) / "data" / "graphic"]
+        dm = pathlib.Path(contents) / "data_mods"
+        if dm.is_dir():
+            bases += [d / "graphic" for d in sorted(dm.iterdir()) if (d / "graphic").is_dir()]
+        if any((b / "movie_thumbnail").is_dir() for b in bases):
             return THUMB_NEW
-        if (g / "thumbnail").is_dir():
+        if any((b / "thumbnail").is_dir() for b in bases):
             return THUMB_OLD
         return None
     return THUMB_NEW if ver >= 33 else THUMB_OLD

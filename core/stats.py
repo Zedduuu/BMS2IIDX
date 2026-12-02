@@ -31,14 +31,25 @@ def chart_stats(path: pathlib.Path) -> dict:
     if notes <= 0:
         return {"ok": False, "path": str(path), "error": "没有可转换音符"}
     sec = max(0.1, tc.total_ms / 1000.0)
-    ticks = [n.tick for n in tc.notes]
-    rec, _cont, _dens = level.recommend(notes, sec, ticks)
+    # DP 谱面按「较忙的一侧」算，与转换页/计划页同一个口径（core/level.recommend_busiest）。
+    # 两侧加起来算会把等级打满：总数天然是单侧的 2 倍，凭空多 3-4 级（§8-L10）。
+    sides: dict[int, list[int]] = {}
+    for n in tc.notes:
+        sides.setdefault(n.side, []).append(n.tick)
+    if len(sides) > 1:
+        # 与 rec_level 选同一侧：按推荐等级挑「较难的一侧」，不是按音符数
+        count, busiest = level.busiest_side(sides, sec)
+        rec, _cont, _dens = level.recommend(count, sec, busiest)
+    else:
+        busiest = [n.tick for n in tc.notes]
+        count = notes
+        rec, _cont, _dens = level.recommend(notes, sec, busiest)
     return {
         "ok": True,
         "path": str(path),
         "length_ms": int(tc.total_ms),
-        "mean_nps": round(notes / sec, 2),
-        "peak_nps": round(level.peak_density(ticks), 2),
+        "mean_nps": round(count / sec, 2),
+        "peak_nps": round(level.peak_density(busiest), 2),
         "rec_level": int(rec),
     }
 
