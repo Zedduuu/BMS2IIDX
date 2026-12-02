@@ -16,7 +16,7 @@
 
 ## 直接使用（普通用户）
 
-1. 下载 Release 里的 `BMS2IIDX-BETA-v0.1-win64.zip`，解压到**可写目录**（不要放 `C:\Program Files`）
+1. 下载 Release 里的 `BMS2IIDX-BETA-v0.2.0-win64.zip`，解压到**可写目录**（不要放 `C:\Program Files`）
 2. 双击 `BMS2IIDX.exe`
 3. 左上「选择」→ 选一首 BMS 的歌曲文件夹 → 「读取」
 4. 勾选要导入的谱面，拖到右边的 SP / DP 难度槽
